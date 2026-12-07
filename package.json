@@ -4,16 +4,14 @@
   "private": true,
   "description": "Kleros: ranked-preference draft app (random serial dictatorship; serial dictatorship when ordered by timestamp). Google Apps Script web app.",
   "scripts": {
-    "test": "node tests/run.js && node tests/api-smoke.js",
+    "test": "node tests/run.js && node tests/api-smoke.js && node tests/release-check.js",
+    "check": "node scripts/check-version.js",
+    "release": "node scripts/release.js dev",
+    "release:real": "node scripts/release.js real",
+    "push": "node scripts/release.js dev --source-only",
     "fixtures": "node fixtures/generate.js",
     "login": "clasp login --no-localhost",
     "status": "clasp status",
-    "prepush": "node scripts/check-version.js",
-    "push": "clasp push --force",
-    "predeploy": "node scripts/check-version.js",
-    "deploy": "clasp push && clasp deploy --description \"dev\"",
-    "prepush:real": "node scripts/check-version.js",
-    "push:real": "clasp -P .clasp.real.json push --force",
     "open": "clasp open-script"
   },
   "devDependencies": {

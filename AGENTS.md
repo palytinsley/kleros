@@ -21,108 +21,96 @@ are in README.md. Shipped changes are in CHANGELOG.md.
 
 ## Definition of done (run this before you report anything)
 
-Do every step that applies, in order. A step you skip goes in the report with the reason.
+The release is one command: `npm run release -- "what changed"`. It runs the tests, checks
+the version rules, pushes to the dev Apps Script project, pulls it back and compares every
+file, saves a version, points the dev /exec link at it, confirms the link serves it,
+commits `version-stamp.json` and pushes the branch to GitHub. It stops at the first
+problem and says what did and did not happen. Your job is the part before it:
 
 1. **Version.** If anything in `src/` changed, bump the version without being asked:
    `version` in package.json and `APP_VERSION` in src/Config.js (`0.6.4` = `v.0.06.4`).
-   Last number for fixes, middle number for features. One bump per piece of work, in the
-   same commit as the change, never a separate "bump" commit afterward.
-2. **Changelog.** Add an entry at the top of CHANGELOG.md for the new version: what changed,
-   in plain language Ken can read.
+   Last number for fixes, middle number for features. One bump per piece of work.
+2. **Changelog.** Add `## X.Y.Z (date)` at the top of CHANGELOG.md: what changed, in plain
+   language Ken can read. The release refuses to run if this entry is missing.
 3. **Docs.** If the change alters anything README.md or this file describes (a setting, a
-   screen, a phase, a command), update that section now. Stale docs are a bug.
-4. **Test.** `npm test` must end in `ALL PASSED` for both suites. If it fails, fix it or
-   stop and report the failure. Never push failing code.
-5. **Push to the dev project.** `npm run push` (never `clasp push` directly; the npm script
-   runs the version check and passes `--force`). Allowed without asking: dev runs only on
-   synthetic fixture data.
-6. **Update the dev web app link.** A push does not change what the /exec link serves.
-   Follow "Updating the /exec deployment" below. Do this without asking; never leave it for
-   Ken to do in the Apps Script editor.
-7. **Commit and push to GitHub.** After every clasp push, commit everything that changed,
-   including `version-stamp.json` (the push rewrites it), then `git push` the branch. Code
-   must never exist only in Apps Script or only in the Codespace. No real data in commit
-   messages.
-8. **Report** to Ken in this shape, short and plain:
-   - Version: v.0.0X.Y (or "no src change, no bump")
+   screen, a phase, a command), update that section now. Stale docs are a bug. No script
+   checks this one, so it is on you.
+4. **Test.** `npm test` must end in `ALL PASSED` for all three suites.
+5. **Commit** the change, bump, changelog and docs together. The release refuses to run
+   with uncommitted work, so that what goes to Apps Script is exactly what is in git.
+6. **Release.** `npm run release -- "what changed"`. Allowed without asking: dev runs only
+   on synthetic fixture data. Never leave it for Ken, and never redeploy by hand.
+7. **Report** to Ken in this shape, short and plain, using the lines the release printed:
+   - Version: v.0.0X.Y (or "no src change, no bump, no release")
    - What changed: one or two lines
-   - Tests: passed (N checks) / failed (why)
-   - Dev source push: done / not done
+   - Tests: all passed / failed (why)
+   - Dev source push: verified / not done (why)
    - Dev /exec link: now serves saved version N / not updated (why)
    - GitHub: commit `abc1234` pushed to `wip-projector`
    - Docs updated: which files, or "none needed"
 
-Then stop.
+Then stop. If the release stopped partway, report exactly which of these lines happened.
+A change that touches only docs or tests needs steps 3 to 5 and a `git push`, no release.
 
-## Releasing
+## Commands
 
-### Dev project (fixture data): automatic
+| Command | What it does |
+| --- | --- |
+| `npm test` | Engine checks, API smoke test, and the release pipeline against a fake clasp |
+| `npm run check` | Version rules only (bump, APP_VERSION, CHANGELOG); changes nothing |
+| `npm run release -- "what changed"` | The full dev release described above |
+| `npm run push` | Dev source only, for checking work in progress on the editors-only /dev link. Tests and version rules still run; the /exec link is **not** updated and nothing is committed. Never the end of a task |
+| `npm run release:real -- "what changed" --confirm X.Y.Z` | The full release to production (rules below) |
 
-The dev project (`.clasp.json`) runs only on synthetic data. Agents push and update its
-/exec link as part of every finished change (steps 5 and 6 above). Ken does not approve,
-type anything, or redeploy by hand for dev.
+There is no other way to push or deploy. Never run `clasp push`, `clasp deploy` or
+`clasp update-deployment` directly: each one skips steps.
 
-### Production (real student data): Ken approves each release
+## Production (real student data): Ken approves each release
 
 1. Only when Ken explicitly approves that release, for that version, in chat. Approval to
    write code or test on dev is not approval to release.
 2. Only from `main`. If the commit to release is not on main, stop and tell Ken. (Today
-   `main` is behind `wip-projector`; it has to be merged first, with Ken's OK.)
-3. Ask Ken to type the version number in chat. Continue only if it matches exactly.
-4. Run the Definition of done steps 1 to 4 first. Then `npm run push:real`, then update the
-   production /exec deployment (below, with `-P .clasp.real.json` on every clasp command),
-   then commit and push to GitHub.
-5. Report the production source push and the production link separately, like the dev
-   report.
+   `main` is behind `wip-projector`; it has to be merged first, with Ken's OK.) The script
+   refuses any other branch.
+3. Ask Ken to type the version number in chat. Pass exactly what he typed:
+   `npm run release:real -- "what changed" --confirm <what Ken typed>`. The script refuses
+   a mismatch. (In an interactive terminal it can also ask Ken directly.)
+4. Report the production source push and the production /exec link as separate lines.
 
 Never run `setupDataSheet` / `setupRealDataSheet`, change web app access, or read the real
 response sheet as part of a release.
 
-### Updating the /exec deployment
+## The /exec deployment
 
-The web app link (`.../exec`) serves a frozen saved version. Students and the QR code use
-it, so it must be updated after every push. Do it with clasp; never make a new deployment.
-Deployment IDs are not written in this public repo. Look them up each time.
-
-1. `npx clasp list-deployments` (add `-P .clasp.real.json` for production). Ignore the
-   `@HEAD` entry; that is the editors-only /dev link.
-2. Find the live deployment: the one whose description starts with `LIVE`. If none is
-   labeled yet and there is exactly one other deployment, that one is live. If there are
-   several and none says `LIVE`, ask Ken once which /exec link he uses (he can copy it from
-   the QR screen), then label it in step 4. Never delete a deployment without asking.
-3. `npx clasp create-version "v.0.0X.Y what changed"` and note the version number it prints.
-4. `npx clasp update-deployment <deploymentId> -V <versionNumber> -d "LIVE v.0.0X.Y what changed"`.
-5. Run `npx clasp list-deployments` again and confirm the live deployment now shows that
-   version number. Report that number. If it does not match, say so; never claim it worked.
-
-Do not use `npm run deploy`. It runs `clasp deploy`, which creates a new deployment (a new
-/exec URL nobody uses) instead of updating the live one, and it pushes without `--force`.
-
-### Checking a push landed (when something looks off)
-
-A push can print success and not land. To compare: copy `.clasp.json` (or
-`.clasp.real.json`) into an empty temp folder as `.clasp.json`, run
-`npx clasp -P <temp>/.clasp.json pull`, then `diff -r src <temp>/src`. Never pull into the
-repo's own `src/`.
+The /exec link serves a frozen saved version; students and the QR code use it. Each
+project has one live deployment, marked by a description starting with `LIVE`. The
+release finds it by that label, so deployment IDs never go in this public repo. If no
+deployment exists yet, the first release creates it. If there are several and none is
+labeled, the release stops before pushing and lists them: ask Ken once which /exec link
+he uses (the QR screen's URL contains its ID), then rerun with `--deployment <id>`, which
+labels it `LIVE` for next time. Never delete a deployment without asking.
 
 ## Git
 
 - Work on `wip-projector` until Ken says to merge. Production releases only from `main`.
-- Commit and push the branch after every clasp push (Definition of done step 7). Otherwise
-  commit and push when Ken asks.
+- Commit before every release (the script enforces it); the release commits the stamp and
+  pushes the branch. Otherwise commit and push when Ken asks.
 - Never commit real student data, `.clasprc.json`, or anything in the `.gitignore` data
   section. This repo is public.
 
 ## Gotchas (learned the hard way)
 
-- Pushing alone does not change what the /exec link serves. Update the deployment.
+- Pushing alone does not change what the /exec link serves. That is why `npm run push` is
+  never the end of a task.
 - An Apps Script editor tab opened before a push can save a stale copy over pushed code.
-  Tell Ken to close and reopen any editor tab after a push.
-- A push that adds OAuth scopes needs re-authorization: Ken runs `setupDataSheet` (dev) or
-  `setupRealDataSheet` (production) once in the editor. Say so in the report.
-- `scripts/check-version.js` only compares against the last push from this machine, using
-  `version-stamp.json`. If the stamp is not committed, a fresh Codespace cannot catch an
-  unbumped change. That is why step 7 commits it.
+  Tell Ken to close and reopen any editor tab after a release.
+- A release that adds OAuth scopes needs re-authorization: Ken runs `setupDataSheet` (dev)
+  or `setupRealDataSheet` (production) once in the editor. Say so in the report.
+- `version-stamp.json` records the last released version and a hash of `src/`. The version
+  check reads the copy committed in git, and only the release script writes it. Don't edit
+  it by hand.
+- If the release fails on a clasp auth error, Ken runs `npm run login` (README, Codespace
+  setup step 3).
 
 ## Stack
 - Google Apps Script + Google Sheets + clasp (`@google/clasp` pinned to 3.4.1).
@@ -171,14 +159,13 @@ repo's own `src/`.
 - `.clasp.json` points at the **dev** Apps Script project. It runs on fixture data and a
   dev "Kleros Data" sheet and shows a visible fixture banner (teal or amber, never violet).
 - `.clasp.real.json` points at the **production** project, which reads the live Form
-  response sheet. Push with `npm run push:real`.
+  response sheet. Release with `npm run release:real` (see "Production" above).
 - Mode and IDs live in Script Properties (`KLEROS_MODE` = `fixture` | `real`,
   `KLEROS_DATA_SHEET_ID`, `TEACHER_ALLOWLIST`), never hard-coded per environment.
 - The Kleros Data sheet is created by `setupDataSheet()` (dev) or `setupRealDataSheet()`
   (production) in src/Setup.js, run once from the editor; clasp cannot create a standalone Sheet. IDs are recorded in README.md.
-- `clasp push` silently skips in a non-TTY shell when `appsscript.json` changed. The npm
-  push scripts already pass `--force`; that is one reason to push only through npm.
-- There is no `deploy:real` script yet. Release with the manual steps in "Releasing" above.
+- `clasp push` silently skips in a non-TTY shell when `appsscript.json` changed. The release
+  script always passes `--force`; another reason never to call clasp directly.
 
 ## Data model (Kleros Data spreadsheet; long tables keyed by DraftID)
 - Drafts: DraftID | Name | CreatedAt | Status (Setup/Previewed/Locked) | SourceSheetID |
@@ -325,8 +312,9 @@ repo's own `src/`.
 - Styling never blocks engine/preview/struck-out/lock work.
 
 ## Tests
-- `npm test` runs the engine checks (tests/run.js → src/Tests.js) and an API smoke test
-  against mocked Apps Script services (tests/api-smoke.js). Fixtures come from
+- `npm test` runs the engine checks (tests/run.js → src/Tests.js), an API smoke test
+  against mocked Apps Script services (tests/api-smoke.js), and the release pipeline
+  (tests/release-check.js: scripts/release.js in a throwaway repo against tests/fake-clasp.js). Fixtures come from
   `npm run fixtures`; never hand-edit src/Fixtures.js.
 - src/Engine.js stays pure JS (no Apps Script services) so Node can test it.
 - Engine tests run on fixtures and assert: no item over capacity; every rostered student
@@ -360,6 +348,3 @@ they use git history and get no version suffix.
 - Auxo adapter (roster step has a stub).
 - Shared-pool mode tested on a cross-period fixture.
 - Colleague-copy README.
-- Release scripts so agents can't skip steps: tests inside the push scripts, a script that
-  updates the /exec deployment and verifies it, a `deploy:real` with a typed-version prompt,
-  and a check that `version-stamp.json` is committed.

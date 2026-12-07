@@ -19,20 +19,17 @@ every change. Shipped changes are in [CHANGELOG.md](CHANGELOG.md).
 | First draft: Form | `1VXK2Cq-8Rj8p3M1AxtM1FXI88shPU3iosL3jvXYyJNs` |
 | First draft: response sheet (read-only) | `1VALSAjgvwgm9AKRuh1zPaYTObUdIq3K959yi8Wphl78` |
 
-Web app (/exec) deployment IDs are deliberately not listed here (public repo). Look them
-up with `npx clasp list-deployments`; the live one's description starts with `LIVE`. See
-AGENTS.md, "Updating the /exec deployment".
-
-Test URLs (always run the latest pushed code, editors only):
-- Dev: https://script.google.com/a/macros/pausd.org/s/AKfycbxzDPM14I19Ih-DwRcseuhvt-YNRfovJDLBCJboVXY/dev
-- Real: https://script.google.com/a/macros/pausd.org/s/AKfycbwZTPVYXJ41FLNCdQtZ-jvCh77mmX1mcevh0fJQclc/dev
+Deployment IDs and web app URLs are deliberately not listed here (public repo). The
+release script finds the live /exec deployment by its `LIVE` label each time. To open a
+link yourself: `npm run open`, then *Deploy → Manage deployments* (the /exec link) or
+*Deploy → Test deployments* (the editors-only /dev link, which runs the latest push).
 
 ## Fixture vs. real
 
 - **Dev** (`.clasp.json`): runs on synthetic fixtures and a dev Kleros Data sheet, with a
   fixture banner on every page.
-- **Real** (`.clasp.real.json`): reads the live Form response sheet. Push with
-  `npm run push:real`.
+- **Real** (`.clasp.real.json`): reads the live Form response sheet. Released only with
+  `npm run release:real`, after Ken approves (see "Releasing").
 
 Each project's Script Properties hold `KLEROS_MODE` (`fixture` or `real`),
 `KLEROS_DATA_SHEET_ID`, and `TEACHER_ALLOWLIST` (comma-separated staff emails).
@@ -51,44 +48,48 @@ Each project's Script Properties hold `KLEROS_MODE` (`fixture` or `real`),
    Open the URL it prints, sign in with the PAUSD account, approve. The browser then
    goes to a `localhost` page that won't load: copy that whole URL from the address bar
    and paste it back into the terminal.
-4. **Push** the source to the dev project. Always push through npm: it checks the version
-   bump and passes `--force` (clasp silently skips a changed `appsscript.json` in a
-   non-interactive shell otherwise):
+4. **Release** to the dev project (see "Releasing" below). On a brand-new project this also
+   creates the one live /exec deployment:
    ```bash
-   npm run push
+   npm run release -- "first release"
    ```
    On a fresh project, open the editor (`npx clasp open-script`) and run
    `setupDataSheet` once (dev) or `setupRealDataSheet` (production). It authorizes the
    script, creates the Kleros Data sheet with all tabs, and sets the Script Properties
    (`KLEROS_MODE` is `fixture` for dev, `real` for production). Run it again after a push
    that adds OAuth scopes, to re-authorize.
-5. **Web app link.** Each project has one live /exec deployment, created once. After that,
-   every push is followed by updating that same deployment to a new saved version (agents
-   do this with clasp; see "Releasing" below). Never create a new deployment per push:
-   that makes a new URL and the QR code keeps serving the old one.
-   When a project's first deployment is created, check under *Deploy → Manage
-   deployments* that the web app is set to *Execute as: Me* and *Who has access: Anyone
-   with a Google account*. Students are on `pausd.us`, so *Anyone within PAUSD* locks them
-   out (see "Student domain" below).
+5. **Web app link.** Each project has one live /exec deployment. Every release updates that
+   same deployment to a new saved version; nothing ever creates a second one (a new
+   deployment means a new URL, and the QR code would keep serving the old one). After a
+   project's first release, check under *Deploy → Manage deployments* that the web app is
+   set to *Execute as: Me* and *Who has access: Anyone with a Google account*. Students
+   are on `pausd.us`, so *Anyone within PAUSD* locks them out (see "Student domain" below).
 
 ## Releasing
 
-Full steps are in AGENTS.md ("Definition of done" and "Releasing"). In short:
+One command does the whole release: tests, version rules (bump, `APP_VERSION`, CHANGELOG
+entry), push, pull-back comparison of every file, a saved version, the /exec link moved to
+it and checked, then `version-stamp.json` committed and the branch pushed to GitHub. It
+refuses to start with uncommitted work, and stops at the first problem.
 
-- **Dev (fixture data):** after tests pass, agents run `npm run push`, update the dev
-  /exec deployment with clasp, then commit and push to GitHub. No approval needed.
-- **Production (real data):** only after Ken approves that version in chat, only from
-  `main`, and only after Ken types the version number. `npm run push:real`, then update the
-  production /exec deployment, then commit and push to GitHub.
-- `npm run deploy` creates a new deployment instead of updating the live one. Don't use it.
+```bash
+npm run release -- "what changed"                               # dev (fixture data), no approval needed
+npm run release:real -- "what changed" --confirm <version>      # production: Ken approves, from main only
+npm run push                                                    # dev source only, work in progress; /exec not updated
+npm run check                                                   # version rules only
+```
+
+Production runs only after Ken approves that version in chat, only from `main`, and only
+with the version number Ken typed. Details and the end-of-task checklist are in AGENTS.md.
+There are no other push or deploy commands; don't call clasp directly.
 
 ## Tests
 
-Run before every push and before reporting a change as done. Both suites must end in
-`ALL PASSED`.
+Run before every release and before reporting a change as done. All three suites must end
+in `ALL PASSED`. (The release runs the first two again itself.)
 
 ```bash
-npm test            # engine checks on fixtures + API smoke test against mocked Apps Script services
+npm test            # engine checks + API smoke test (mocked Apps Script) + release pipeline against a fake clasp
 npm run fixtures    # regenerate fixtures/ and src/Fixtures.js (deterministic, all fake)
 ```
 In the Apps Script editor, `runEngineTests` runs the same engine checks.
