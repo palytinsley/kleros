@@ -1,0 +1,529 @@
+<script>
+(function () {
+  'use strict';
+  var MODE = document.body.getAttribute('data-mode');
+  var FIXTURE = MODE === 'fixture';
+  var state = { drafts: [], draft: null, step: 1, view: null, poolTab: null, filterPhase: '', filterStatus: '', rolledId: null, clearedId: null, roster: null, items: [] };
+  var app = document.getElementById('app');
+
+  // ---------- helpers ----------
+  function esc(s) { return String(s == null ? '' : s).replace(/[&<>"']/g, function (c) { return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]; }); }
+  function $(sel) { return app.querySelector(sel); }
+  function $$(sel) { return Array.prototype.slice.call(app.querySelectorAll(sel)); }
+  function call(fn) {
+    var args = Array.prototype.slice.call(arguments, 1);
+    app.classList.add('busy');
+    return new Promise(function (resolve, reject) {
+      google.script.run
+        .withSuccessHandler(function (r) { app.classList.remove('busy'); resolve(r); })
+        .withFailureHandler(function (e) { app.classList.remove('busy'); reject(e); })[fn].apply(null, args);
+    });
+  }
+  function toast(msg, isErr) {
+    var t = document.getElementById('toast');
+    t.textContent = msg; t.className = 'toast' + (isErr ? ' err' : ''); t.hidden = false;
+    clearTimeout(toast._t); toast._t = setTimeout(function () { t.hidden = true; }, isErr ? 9000 : 3500);
+  }
+  function fail(e) { toast((e && e.message) || String(e), true); }
+  function opts(list, sel, blank) {
+    return (blank ? '<option value="">' + esc(blank) + '</option>' : '') + list.map(function (v) {
+      var val = typeof v === 'object' ? v.value : v, lab = typeof v === 'object' ? v.label : v;
+      return '<option value="' + esc(val) + '"' + (String(val) === String(sel) ? ' selected' : '') + '>' + esc(lab) + '</option>';
+    }).join('');
+  }
+
+  // ---------- drafts ----------
+  var picker = document.getElementById('draftPicker');
+  function renderPicker() {
+    picker.innerHTML = state.drafts.length
+      ? opts(state.drafts.map(function (d) { return { value: d.id, label: d.name + ' · ' + d.status }; }), state.draft && state.draft.id, 'Choose a draft…')
+      : '<option value="">No drafts yet</option>';
+  }
+  picker.addEventListener('change', function () { if (picker.value) openDraft(picker.value); });
+  document.getElementById('newDraftBtn').addEventListener('click', function () { state.draft = null; state.step = 1; renderWizard(); renderPicker(); });
+
+  function refreshDrafts() {
+    return call('api_bootstrap').then(function (b) { state.drafts = b.drafts; renderPicker(); return b; });
+  }
+  function openDraft(id) {
+    call('api_getDraft', id).then(function (d) {
+      state.draft = d; state.rolledId = null; state.clearedId = null; renderPicker();
+      if (d.status === 'Setup') { state.step = firstIncompleteStep(d); renderWizard(); }
+      else loadDashboard();
+    }).catch(fail);
+  }
+  function firstIncompleteStep(d) {
+    if (!d.sourceSheetId || !d.sourceTab) return 2;
+    if (!d.fieldMap || !d.fieldMap.email) return 3;
+    if (!d.rosterCount && d.settings.rosterMode !== 'submissions') return 4;
+    if (!d.items.length) return 5;
+    return 6;
+  }
+
+  // ---------- wizard ----------
+  var STEPS = ['Name', 'Source', 'Fields', 'Roster', 'Items', 'Settings'];
+  function shell(inner) {
+    var d = state.draft;
+    var done = d ? firstIncompleteStep(d) : 1;
+    app.innerHTML = '<div class="glass pad"><div class="steps">' + STEPS.map(function (s, i) {
+      var n = i + 1;
+      return '<span data-step="' + n + '" class="' + (n === state.step ? 'on' : n < done || (d && d.status !== 'Setup') ? 'done' : '') + '">' + n + '. ' + s + '</span>';
+    }).join('') + (d && d.status !== 'Setup' ? '<span data-dash="1"><i class="ti ti-layout-dashboard"></i> Dashboard</span>' : '') +
+      '</div>' + inner + '</div>';
+    $$('.steps span[data-step]').forEach(function (el) {
+      el.addEventListener('click', function () { if (!state.draft && el.dataset.step !== '1') return; state.step = Number(el.dataset.step); renderWizard(); });
+    });
+    var dash = $('.steps span[data-dash]'); if (dash) dash.addEventListener('click', loadDashboard);
+  }
+  function renderWizard() { [null, step1, step2, step3, step4, step5, step6][state.step](); }
+  function next() { state.step++; renderWizard(); }
+
+  function step1() {
+    var d = state.draft;
+    shell('<h1>Name the draft</h1><p class="muted">One draft per pick list, e.g. "Supreme Court Case Project".</p>' +
+      '<label>Draft name</label><input type="text" id="name" value="' + esc(d ? d.name : '') + '" placeholder="Supreme Court Case Project">' +
+      '<div class="btns"><button class="btn primary" id="save">Continue <i class="ti ti-arrow-right"></i></button></div>');
+    $('#save').onclick = function () {
+      var name = $('#name').value.trim();
+      if (!name) return toast('Give the draft a name.', true);
+      call('api_saveDraft', d ? d.id : null, { name: name }).then(function (nd) {
+        state.draft = nd; return refreshDrafts();
+      }).then(next).catch(fail);
+    };
+  }
+
+  function step2() {
+    var d = state.draft;
+    shell('<h1>Source responses</h1><p class="muted">The Google Form response sheet. Kleros only reads it; it never edits it.</p>' +
+      '<div class="row"><div><label>Response sheet URL or ID</label><input type="text" id="sid" value="' + esc(d.sourceSheetId) + '" placeholder="https://docs.google.com/spreadsheets/d/…"></div>' +
+      '<div class="shrink"><button class="btn ghost" id="load">Load tabs</button></div>' +
+      (FIXTURE ? '<div class="shrink"><button class="btn ghost" id="fx"><i class="ti ti-flask"></i> Use fixture responses</button></div>' : '') + '</div>' +
+      '<div id="tabBox"></div>');
+    function showTabs(info, sel) {
+      $('#tabBox').innerHTML = '<label>Tab in “' + esc(info.name) + '”</label><select id="tab">' + opts(info.tabs, sel || d.sourceTab || info.tabs[0]) + '</select>' +
+        (info.formUrl ? '<p class="small muted">Linked Form found; step 5 can load items from it.</p>' : '') +
+        '<div class="btns"><button class="btn primary" id="save">Continue <i class="ti ti-arrow-right"></i></button></div>';
+      $('#save').onclick = function () {
+        call('api_saveDraft', d.id, { sourceSheetId: info.id, sourceTab: $('#tab').value, settings: { formUrl: info.formUrl || d.settings.formUrl || '' } })
+          .then(function (nd) { state.draft = nd; next(); }).catch(fail);
+      };
+    }
+    $('#load').onclick = function () { call('api_listTabs', $('#sid').value).then(function (i) { showTabs(i); }).catch(fail); };
+    if (FIXTURE) $('#fx').onclick = function () {
+      call('api_fixtureSource').then(function (fx) { $('#sid').value = fx.id; return call('api_listTabs', fx.id).then(function (i) { showTabs(i, fx.tab); }); }).catch(fail);
+    };
+    if (d.sourceSheetId) call('api_listTabs', d.sourceSheetId).then(function (i) { showTabs(i); }).catch(fail);
+  }
+
+  function step3() {
+    var d = state.draft;
+    shell('<h1>Map fields</h1><p class="muted">Match Kleros fields to the sheet’s columns. Choice 1 and Email are required.</p><div id="fm">Reading header…</div>');
+    call('api_readSourceHeader', d.sourceSheetId, d.sourceTab).then(function (h) {
+      var fm = d.fieldMap && d.fieldMap.email ? d.fieldMap : h.guess;
+      var fields = [['timestamp', 'Timestamp'], ['email', 'Email'], ['first', 'First name'], ['last', 'Last name'], ['period', 'Period']];
+      var html = '<p class="small muted">' + h.rowCount + ' response rows found.</p><div class="grid2"><div>';
+      fields.forEach(function (f) { html += '<label>' + f[1] + '</label><select data-f="' + f[0] + '">' + opts(h.header, fm[f[0]], '(none)') + '</select>'; });
+      html += '</div><div>';
+      for (var i = 0; i < 5; i++) html += '<label>Choice ' + (i + 1) + '</label><select data-c="' + i + '">' + opts(h.header, (fm.choices || [])[i], '(none)') + '</select>';
+      html += '</div></div><label>No-preference sentinel (ends a student’s list)</label><input type="text" id="sent" value="' + esc(d.settings.sentinel && d.settings.sentinel !== 'No Preference - Surprise Me' ? d.settings.sentinel : h.sentinel) + '">' +
+        '<div class="btns"><button class="btn primary" id="save">Continue <i class="ti ti-arrow-right"></i></button></div>';
+      $('#fm').innerHTML = html;
+      $('#save').onclick = function () {
+        var map = { choices: [] };
+        $$('select[data-f]').forEach(function (s) { map[s.dataset.f] = s.value; });
+        $$('select[data-c]').forEach(function (s) { if (s.value) map.choices.push(s.value); });
+        if (!map.email || !map.choices.length) return toast('Map Email and at least Choice 1.', true);
+        call('api_saveDraft', d.id, { fieldMap: map, settings: { sentinel: $('#sent').value.trim() || 'No Preference - Surprise Me' } })
+          .then(function (nd) { state.draft = nd; next(); }).catch(fail);
+      };
+    }).catch(fail);
+  }
+
+  function step4() {
+    var d = state.draft;
+    var cur = d.rosterCount ? '<p><span class="chip ok">' + d.rosterCount + ' students</span> ' +
+      Object.keys(d.rosterPeriods).sort().map(function (p) { return esc(p) + ': ' + d.rosterPeriods[p]; }).join(' · ') + ' <span class="muted small">(' + esc(d.rosterSource) + ')</span></p>'
+      : d.settings.rosterMode === 'submissions' ? '<p><span class="chip warn">Submissions only</span> <span class="small muted">Students who never submitted won’t be drafted.</span></p>' : '';
+    shell('<h1>Roster</h1><p class="muted">Matches submissions by email. Students on the roster with no submission become No Preference.</p>' + cur +
+      '<div class="tabs" id="rtabs"><button data-t="schoology" class="on">Schoology export</button><button data-t="manual">Manual paste</button><button data-t="auxo">Auxo</button><button data-t="subs">Submissions only</button></div><div id="rbody"></div>' +
+      (d.rosterCount || d.settings.rosterMode === 'submissions' ? '<div class="btns"><button class="btn primary" id="cont">Continue <i class="ti ti-arrow-right"></i></button></div>' : ''));
+    if ($('#cont')) $('#cont').onclick = next;
+    function tab(t) {
+      $$('#rtabs button').forEach(function (b) { b.classList.toggle('on', b.dataset.t === t); });
+      var body = $('#rbody');
+      if (t === 'auxo') { body.innerHTML = '<p class="muted"><i class="ti ti-plug"></i> Auxo adapter is a stub (Milestone 3). Use a Schoology export or paste for now.</p>'; return; }
+      if (t === 'subs') {
+        body.innerHTML = '<p class="muted">Draft only students who submitted. Use this only if no roster is available.</p><button class="btn ghost" id="subsOnly">Use submissions only</button>';
+        $('#subsOnly').onclick = function () { call('api_useSubmissionsOnly', d.id).then(function (nd) { state.draft = nd; step4(); }).catch(fail); };
+        return;
+      }
+      body.innerHTML = (t === 'schoology' ? '<label>Gradebook CSV file</label><input type="file" id="file" accept=".csv,.tsv,.txt">' : '') +
+        '<label>' + (t === 'schoology' ? '…or paste the CSV / copied cells' : 'Paste rows copied from a sheet (with a header row)') + '</label><textarea id="rtext" placeholder="First Name, Last Name, Email, Section…"></textarea>' +
+        '<div class="btns"><button class="btn ghost" id="parse">Read columns</button>' + (FIXTURE ? '<button class="btn ghost" id="fxr"><i class="ti ti-flask"></i> Load fixture Schoology CSV</button>' : '') + '</div><div id="rmap"></div>';
+      if ($('#file')) $('#file').onchange = function (e) {
+        var f = e.target.files[0]; if (!f) return;
+        var rd = new FileReader(); rd.onload = function () { $('#rtext').value = rd.result; }; rd.readAsText(f);
+      };
+      if ($('#fxr')) $('#fxr').onclick = function () { call('api_fixtureRosterText').then(function (t) { $('#rtext').value = t; }).catch(fail); };
+      $('#parse').onclick = function () {
+        var text = $('#rtext').value;
+        call('api_parseRoster', text).then(function (p) { showMap(p, text, t === 'schoology' ? 'Schoology' : 'Manual'); }).catch(fail);
+      };
+    }
+    function showMap(p, text, source) {
+      var cols = p.header.map(function (h, i) { return { value: i, label: h || ('Column ' + (i + 1)) }; });
+      var g = p.guess;
+      function sel(k, lab) { return '<div><label>' + lab + '</label><select data-m="' + k + '">' + opts(cols, g[k] >= 0 ? g[k] : '', '(none)') + '</select></div>'; }
+      $('#rmap').innerHTML = '<h3>' + p.total + ' rows · header found on line ' + (p.headerRow + 1) + '</h3>' +
+        '<div class="row">' + sel('email', 'Email') + sel('first', 'First name') + sel('last', 'Last name') + sel('fullName', 'Full name (if no first/last)') + '</div>' +
+        '<div class="row">' + sel('period', 'Period / section column') + '<div><label>…or every row is period</label><input type="text" id="cperiod" placeholder="Period 2"></div>' +
+        '<div><label>Import mode</label><select id="rmode">' + opts([{ value: 'replace', label: 'Replace roster' }, { value: 'append', label: 'Add to roster (another section)' }], 'replace') + '</select></div></div>' +
+        '<div class="solid" style="margin-top:14px"><table><tr>' + p.header.map(function (h) { return '<th>' + esc(h) + '</th>'; }).join('') + '</tr>' +
+        p.preview.map(function (r) { return '<tr>' + p.header.map(function (_, i) { return '<td>' + esc(r[i]) + '</td>'; }).join('') + '</tr>'; }).join('') + '</table></div>' +
+        '<div class="btns"><button class="btn primary" id="saveR">Import roster</button></div>';
+      $('#saveR').onclick = function () {
+        var map = {};
+        $$('select[data-m]').forEach(function (s) { map[s.dataset.m] = s.value === '' ? -1 : Number(s.value); });
+        if (map.period >= 0 && $('#cperiod').value.trim()) map.period = -1;
+        call('api_saveRoster', d.id, text, { map: map, headerRow: p.headerRow, constPeriod: $('#cperiod').value.trim(), mode: $('#rmode').value, source: source })
+          .then(function (nd) { state.draft = nd; toast('Roster saved: ' + nd.rosterCount + ' students.'); step4(); }).catch(fail);
+      };
+    }
+    $$('#rtabs button').forEach(function (b) { b.onclick = function () { tab(b.dataset.t); }; });
+    tab('schoology');
+  }
+
+  function step5() {
+    var d = state.draft;
+    state.items = d.items.length ? d.items.slice() : state.items;
+    shell('<h1>Items</h1><p class="muted">Exact strings, including difficulty asterisks. Capacity = students per item per pool.</p>' +
+      '<div class="row"><div><label>Form URL or ID</label><input type="text" id="form" value="' + esc(d.settings.formUrl || '') + '"></div>' +
+      '<div class="shrink"><button class="btn ghost" id="fromForm"><i class="ti ti-forms"></i> Load from Form</button></div>' +
+      (FIXTURE ? '<div class="shrink"><button class="btn ghost" id="fxi"><i class="ti ti-flask"></i> Fixture items</button></div>' : '') + '</div>' +
+      '<div class="row"><div><label>Sheet URL or ID (optional)</label><input type="text" id="rsid"></div><div><label>Range</label><input type="text" id="ra1" placeholder="Cases!A2:A40"></div>' +
+      '<div class="shrink"><button class="btn ghost" id="fromRange">Load range</button></div></div>' +
+      '<label>Items, one per line (optional tab + capacity). Editing here replaces the list.</label><textarea id="ilist"></textarea>' +
+      '<label>Pool scope</label><select id="scope">' + opts([{ value: 'period', label: 'Per period (each period gets the full list)' }, { value: 'shared', label: 'Shared across periods' }], d.settings.poolScope || 'period') + '</select>' +
+      '<div class="btns"><button class="btn primary" id="save">Save items &amp; continue <i class="ti ti-arrow-right"></i></button></div>');
+    function fill(list) {
+      $('#ilist').value = list.map(function (it) { return typeof it === 'string' ? it : (it.capacity > 1 ? it.item + '\t' + it.capacity : it.item); }).join('\n');
+    }
+    fill(state.items);
+    $('#fromForm').onclick = function () { call('api_loadItemsFromForm', $('#form').value, d.settings.sentinel).then(function (l) { fill(l); toast(l.length + ' items loaded from the Form.'); }).catch(fail); };
+    $('#fromRange').onclick = function () { call('api_loadItemsFromRange', $('#rsid').value, $('#ra1').value).then(fill).catch(fail); };
+    if ($('#fxi')) $('#fxi').onclick = function () { call('api_fixtureItems').then(fill).catch(fail); };
+    $('#save').onclick = function () {
+      var items = $('#ilist').value.split(/\r?\n/).map(function (line) {
+        var parts = line.split('\t');
+        return { item: parts[0].trim(), capacity: Number(parts[1]) || 1 };
+      }).filter(function (x) { return x.item; });
+      state.items = items;
+      call('api_saveItems', d.id, items, $('#scope').value).then(function (nd) { state.draft = nd; toast(nd.items.length + ' items saved.'); next(); }).catch(fail);
+    };
+  }
+
+  function step6() {
+    var d = state.draft, s = d.settings;
+    shell('<h1>Settings</h1>' +
+      '<div class="grid2"><div>' +
+      '<label>Draft order</label><select id="order">' + opts([{ value: 'random', label: 'Random (seeded)' }, { value: 'timestamp', label: 'Timestamp (earliest first)' }], s.order) + '</select>' +
+      '<label>Random seed</label><input type="text" value="' + esc(d.seed) + '" disabled><p class="small muted">Same seed + same inputs = same result. Re-roll from the dashboard.</p>' +
+      '<label class="check"><input type="checkbox" id="cutOn"' + (s.cutoffOn ? ' checked' : '') + '> Only accept submissions before</label>' +
+      '<input type="datetime-local" id="cutoff" value="' + esc(s.cutoff || '') + '">' +
+      '</div><div>' +
+      '<label class="check"><input type="checkbox" id="rank"' + (s.showRank ? ' checked' : '') + '> Projector grid shows rank received</label>' +
+      '<label>Reveal mode (projector grid)</label><select id="reveal">' + opts([{ value: 'one', label: 'One at a time' }, { value: 'all', label: 'All at once' }], s.revealMode) + '</select>' +
+      '<p class="small muted">Duplicates: the latest submission before the cutoff wins. Excluded rows stay visible in Submissions with a reason.</p>' +
+      '</div></div>' +
+      '<h3>Presentation mode</h3>' +
+      '<div class="grid2"><div>' +
+      '<label>Countdown before the draft (seconds)</label><input type="number" id="cd" min="1" max="10" value="' + esc(s.countdownSeconds || 5) + '">' +
+      '<label>Countdown before the final fill (seconds)</label><input type="number" id="cdf" min="1" max="10" value="' + esc(s.finalCountdownSeconds || 3) + '">' +
+      '</div><div>' +
+      '<label>Reveal speed (4 is the default; lower is faster)</label><input type="number" id="rs" min="1" max="20" value="' + esc(s.revealSeconds || 4) + '">' +
+      '<label>Student page URL (for the QR code)</label><input type="text" id="surl" value="' + esc(s.studentUrl || '') + '" placeholder="https://script.google.com/macros/s/…/exec">' +
+      '<p class="small muted">Leave blank to use this web app’s own published URL. Paste the <b>/exec</b> URL if the QR code comes up empty.</p>' +
+      '</div></div>' +
+      '<div class="btns"><button class="btn primary" id="save">Save &amp; open dashboard <i class="ti ti-layout-dashboard"></i></button></div>');
+    $('#save').onclick = function () {
+      if ($('#cutOn').checked && !$('#cutoff').value) return toast('Pick a cutoff date and time, or uncheck the cutoff.', true);
+      var num = function (sel, lo, hi, dflt) {
+        var n = Math.round(Number($(sel).value));
+        return isNaN(n) ? dflt : Math.max(lo, Math.min(hi, n));
+      };
+      call('api_saveDraft', d.id, { settings: { order: $('#order').value, cutoffOn: $('#cutOn').checked, cutoff: $('#cutoff').value,
+        showRank: $('#rank').checked, revealMode: $('#reveal').value,
+        countdownSeconds: num('#cd', 1, 10, 5), finalCountdownSeconds: num('#cdf', 1, 10, 3),
+        revealSeconds: num('#rs', 1, 20, 4), studentUrl: $('#surl').value.trim() } })
+        .then(function (nd) { state.draft = nd; state.rolledId = null; return refreshDrafts(); }).then(loadDashboard).catch(fail);
+    };
+  }
+
+  // ---------- dashboard ----------
+  /** Nothing runs until the teacher asks: show the ready screen unless this draft was rolled. */
+  function loadDashboard() {
+    if (!state.draft) return;
+    if (state.rolledId !== state.draft.id) return renderReady();
+    runDraft(renderView);
+  }
+
+  function runDraft(then) {
+    var id = state.draft.id;
+    app.innerHTML = '<div class="glass pad"><p class="muted">Running the draft…</p></div>';
+    call('api_preview', id).then(function (v) { state.rolledId = id; state.clearedId = null; then(v); }).then(refreshDrafts).catch(function (e) {
+      fail(e); app.innerHTML = '<div class="glass pad"><p>Couldn’t run the draft.</p><p class="muted">' + esc(e.message || e) + '</p><button class="btn ghost" id="edit">Edit setup</button></div>';
+      $('#edit').onclick = function () { state.step = firstIncompleteStep(state.draft); renderWizard(); };
+    });
+  }
+
+  function renderReady() {
+    var d = state.draft, locked = d.status === 'Locked';
+    var periods = d.settings.poolScope === 'shared' ? ['Shared'] : Object.keys(d.rosterPeriods || {}).sort();
+    // Only after Clear board, never after a page refresh: Present draws a new order.
+    var fresh = state.clearedId === d.id && !locked;
+    app.innerHTML = '<div class="glass pad" style="text-align:center;padding:48px 16px"><h1>' + esc(d.name) + '</h1>' +
+      '<p class="muted">' + (locked ? 'This draft is locked. Results are hidden until you show them.' : fresh ? 'Board cleared. Present will draw a new order; Roll draft brings back the current one.'
+        : 'Ready when you are. No results are on screen.') + '</p>' +
+      '<div class="btns" style="justify-content:center">' +
+      '<button class="btn primary" id="roll"><i class="ti ti-dice-5"></i> ' + (locked ? 'Show results' : 'Roll draft') + '</button>' +
+      (periods.length ? '<select id="readyPool" style="width:auto">' + opts(periods, state.poolTab) + '</select>' +
+        '<button class="btn ghost" id="present"><i class="ti ti-presentation"></i> Present</button>' : '') +
+      '<button class="btn ghost" id="edit"><i class="ti ti-settings"></i> Setup</button></div></div>';
+    $('#roll').onclick = function () { runDraft(renderView); };
+    $('#edit').onclick = function () { state.step = 1; renderWizard(); };
+    var pres = $('#present');
+    if (pres) pres.onclick = function () {
+      var pool = $('#readyPool').value;
+      if (fresh) return presentFreshRoll(pool);
+      // Run first (so student pages work from the QR code), but go straight to the show.
+      runDraft(function (v) { state.view = v; state.poolTab = pool; present(pool); });
+    };
+  }
+
+  function presentFreshRoll(pool) {
+    var d = state.draft;
+    if (!confirm('Draw a new order and present ' + pool + '? This replaces the current results for every period, ' +
+      'including follow-up picks, teacher assignments, hand changes and overrides. This is logged.')) return;
+    call('api_reroll', d.id).then(function (v) {
+      state.clearedId = null; state.rolledId = d.id; state.view = v; state.poolTab = pool;
+      present(pool);
+    }).catch(fail);
+  }
+
+  function renderView(v) {
+    state.view = v;
+    if (v.locked) return renderLocked(v);
+    var d = v.draft, t = v.totals;
+    if (!state.poolTab || !v.pools.some(function (p) { return p.name === state.poolTab; })) state.poolTab = v.pools.length ? v.pools[0].name : null;
+    var s = d.settings;
+    var head = '<div class="glass pad"><div class="row" style="align-items:center"><div><h1>' + esc(d.name) + '</h1>' +
+      '<span class="chip ' + esc(d.status) + '">' + esc(d.status) + '</span> <span class="small muted">Seed ' + esc(d.seed) + ' · ' + (s.order === 'timestamp' ? 'timestamp order' : 'random order') +
+      (s.cutoffOn ? ' · cutoff ' + esc(s.cutoff.replace('T', ' ')) : '') + ' · ' + (s.poolScope === 'shared' ? 'shared pool' : 'per period') + '</span></div>' +
+      '<div class="shrink btns" style="margin:0"><button class="btn ghost" id="refresh"><i class="ti ti-refresh"></i> Refresh</button>' +
+      '<button class="btn ghost" id="edit"><i class="ti ti-settings"></i> Setup</button>' +
+      '<button class="btn ghost" id="clearBoard" title="Hide the results. Nothing changes unless you then click Present, which offers a new roll."><i class="ti ti-eraser"></i> Clear board</button>' +
+      '<button class="btn ghost" id="reroll"><i class="ti ti-dice-5"></i> Re-roll</button>' +
+      '<button class="btn ghost" id="present"><i class="ti ti-presentation"></i> Present</button>' +
+      '<button class="btn primary" id="lock"><i class="ti ti-lock"></i> Lock</button></div></div>' +
+      '<div class="stats">' + stat(t.included, 'submissions used') + stat(t.students, 'students') + stat(t.assigned, 'assigned') +
+      stat(t.needsTeacher, 'needs teacher', t.needsTeacher ? 'warn' : '') + stat(t.waiting, 'waiting on Phase C', t.waiting ? 'warn' : '') + '</div></div>';
+    app.innerHTML = head + checksPanel(v.checks) + '<div class="glass pad" id="poolBox"></div>';
+    $('#refresh').onclick = loadDashboard;
+    $('#edit').onclick = function () { state.step = 1; renderWizard(); };
+    $('#reroll').onclick = function () {
+      var fu = v.pools.reduce(function (n, p) { return n + ((p.followUp && p.followUp.picked) || 0); }, 0);
+      if (!confirm('Re-roll the seed? Everyone’s draft order changes, and teacher picks, hand changes and overrides are cleared.' +
+        (fu ? ' The ' + fu + ' follow-up pick(s) already made are cleared too, because a new order changes who strikes out.' : '') +
+        ' This is logged.')) return;
+      call('api_reroll', d.id).then(renderView).catch(fail);
+    };
+    $('#clearBoard').onclick = function () { state.rolledId = null; state.clearedId = d.id; renderReady(); };
+    $('#lock').onclick = function () { doLock(false); };
+    $('#present').onclick = function () { present(state.poolTab); };
+    renderPool();
+  }
+  function stat(n, lab, cls) { return '<div class="stat"><b' + (cls ? ' style="color:var(--amber)"' : '') + '>' + n + '</b><span>' + esc(lab) + '</span></div>'; }
+
+  function checksPanel(c) {
+    var tiers = [
+      ['bad', 'Unknown items (not in item list)', c.unknownItems],
+      ['bad', 'Capacity shortfall', c.shortfall],
+      ['warn', 'Not on roster (drafted from their submission)', c.notOnRoster],
+      ['warn', 'Period on form differs from roster (roster used)', c.periodMismatch],
+      ['warn', 'No submission (No Preference)', c.nonSubmitters],
+      ['', 'Submitted with no real choices (No Preference)', c.emptyLists],
+      ['', 'Repeated items removed', c.repeats]
+    ];
+    var counts = [['After cutoff (excluded)', c.afterCutoff], ['Duplicates (earlier excluded)', c.duplicates], ['Missing email (excluded)', c.noEmail]];
+    var html = '<div class="glass pad checks"><h2>Data checks</h2>';
+    var any = false;
+    tiers.forEach(function (t) {
+      if (!t[2].length) return; any = true;
+      html += '<details><summary><span>' + esc(t[1]) + '</span><span class="chip ' + t[0] + '">' + t[2].length + '</span></summary><div class="list">' +
+        t[2].map(function (x) { return '<div>' + esc(x) + '</div>'; }).join('') + '</div></details>';
+    });
+    var cnt = counts.filter(function (x) { return x[1]; });
+    if (cnt.length) { any = true; html += '<p class="small muted" style="margin:10px 0 0">' + cnt.map(function (x) { return esc(x[0]) + ': ' + x[1]; }).join(' · ') + ' — see the Submissions tab in Kleros Data.</p>'; }
+    if (!any) html += '<p class="muted">No issues found.</p>';
+    return html + '</div>';
+  }
+
+  /** Presentation mode: a read-only reveal of a draft that was already computed. */
+  function present(pool, final) {
+    if (!state.view || !pool) return toast('Pick a period first.', true);
+    var id = (state.view.draft || {}).id;
+    var back = function () { loadDashboard(); };
+    if (final) window.KlerosShow.openFinal(id, pool, back);
+    else window.KlerosShow.open(id, pool, back);
+  }
+
+  /** Live follow-up counter, labels only. The picks themselves show on the projector board. */
+  function followUpPanel(p) {
+    var f = p.followUp;
+    if (!f || !f.total) return '';
+    var chips = function (list, cls) {
+      return list.map(function (l) { return '<span class="chip ' + cls + '">' + esc(l) + '</span>'; }).join(' ');
+    };
+    return '<div class="followup"><div class="row" style="align-items:center">' +
+      '<div><h2 style="margin:0">Follow-up picks · ' + f.picked + ' of ' + f.total + ' struck-out students done</h2>' +
+      '<p class="small muted" style="margin:4px 0 0">Students scan the QR on the projector and pick from the leftovers. ' +
+      'First come, first served. Each pick appears on the projector board as it comes in.</p></div>' +
+      '<div class="shrink btns" style="margin:0">' +
+      '<button class="btn ghost" id="fuRefresh"><i class="ti ti-refresh"></i> Refresh</button>' +
+      '<button class="btn primary" id="runFill"' + (p.blocked ? ' disabled' : '') + '><i class="ti ti-player-play"></i> Run final fill</button>' +
+      '</div></div>' +
+      (f.done.length ? '<p class="small"><span class="muted">Picked:</span> ' + chips(f.done, 'ok') + '</p>' : '') +
+      (f.outstanding.length ? '<p class="small"><span class="muted">Still deciding:</span> ' + chips(f.outstanding, 'warn') + '</p>' : '') +
+      '</div>';
+  }
+
+  function renderPool() {
+    var v = state.view, box = document.getElementById('poolBox');
+    var p = v.pools.filter(function (x) { return x.name === state.poolTab; })[0];
+    if (!p) { box.innerHTML = '<p class="muted">No students found.</p>'; return; }
+    var html = '<div class="tabs">' + v.pools.map(function (x) {
+      var flag = x.blocked ? ' <span class="chip warn">!</span>' : '';
+      return '<button data-pool="' + esc(x.name) + '" class="' + (x.name === p.name ? 'on' : '') + '">' + esc(x.name) + ' · ' + x.students + flag + '</button>';
+    }).join('') + '<button class="present" data-present="1"><i class="ti ti-presentation"></i> Present ' + esc(p.name) + '</button></div>';
+    html += followUpPanel(p);
+
+    // Once the fill has run, changes go through the roster table so nobody else is reshuffled.
+    if (p.blocked && p.needsTeacher.length) {
+      var unresolved = p.needsTeacher.filter(function (n) { return n.status === 'Needs teacher'; }).length;
+      html += '<div class="struck"><div class="row" style="align-items:center"><div><h2 style="margin:0">Struck out · ' + unresolved + ' need a teacher pick</h2>' +
+        '<p class="small muted" style="margin:4px 0 0">No Preference fill waits until these are resolved.</p></div>' +
+        '<div class="shrink"><button class="btn danger" id="override"><i class="ti ti-bolt"></i> Override: fill now</button></div></div>' +
+        '<table><tr><th>Student</th><th>Their choices (all taken)</th><th>Assign</th></tr>' +
+        p.needsTeacher.map(function (n) {
+          var open = p.openAfterB.slice();
+          if (n.item && open.indexOf(n.item) < 0) open.unshift(n.item);
+          return '<tr><td>' + esc(n.label) + '</td><td class="choices">' + n.choices.map(esc).join('<br>') + '</td><td><select data-assign="' + esc(n.key) + '">' +
+            opts(open, n.item, 'Choose an open item…') + '</select></td></tr>';
+        }).join('') + '</table></div>';
+    }
+
+    var phases = ['Chooser', 'TeacherAssigned', 'FollowUp', 'NoPreference', 'HandAssigned', 'Locked-in'], statuses = ['Assigned', 'Needs teacher', 'Waiting'];
+    var rows = p.rows.filter(function (r) { return (!state.filterPhase || r.phase === state.filterPhase) && (!state.filterStatus || r.status === state.filterStatus); });
+    html += '<div class="filters"><select id="fPhase">' + opts(phases, state.filterPhase, 'All phases') + '</select><select id="fStatus">' + opts(statuses, state.filterStatus, 'All statuses') + '</select>' +
+      '<span class="small muted" style="align-self:center">' + rows.length + ' of ' + p.rows.length + ' · ' + p.capacity + ' slots</span></div>' +
+      '<p class="small muted">Change anyone’s item from its dropdown. Only open items are listed, and nobody else’s changes.</p>' +
+      '<div class="solid"><table><tr><th>Student</th><th>Item</th><th>Rank</th><th>Phase</th><th>Status</th><th>Note</th></tr>' +
+      rows.map(function (r) {
+        var cls = r.status === 'Assigned' ? 'ok' : 'warn';
+        var choices = (r.item ? [r.item] : []).concat(p.openNow.filter(function (i) { return i !== r.item; }));
+        var select = '<select data-hand="' + esc(r.key) + '" data-label="' + esc(r.label) + '" data-was="' + esc(r.item) + '">' +
+          opts(choices, r.item, r.item ? '' : 'Choose an open item…') + '</select>';
+        return '<tr><td>' + esc(r.label) + '</td><td>' + select + '</td><td>' + esc(r.rank) + '</td><td>' + esc(r.phase) + '</td><td><span class="chip ' + cls + '">' + esc(r.status) + '</span></td><td class="small muted">' + esc(r.note) + '</td></tr>';
+      }).join('') + '</table></div>';
+    box.innerHTML = html;
+    $$('#poolBox [data-pool]').forEach(function (b) { b.onclick = function () { state.poolTab = b.dataset.pool; renderPool(); }; });
+    var pres = $('#poolBox [data-present]');
+    if (pres) pres.onclick = function () { present(p.name); };
+    var fur = $('#fuRefresh');
+    if (fur) fur.onclick = loadDashboard;
+    var rfill = $('#runFill');
+    if (rfill) rfill.onclick = function () {
+      call('api_finalFill', v.draft.id, p.name).then(function (r) {
+        if (!r.ok) return toast('Still waiting on ' + r.outstanding.length + ' struck-out student(s): ' +
+          r.outstanding.join(', ') + '. Assign them below, or use Override: fill now.', true);
+        present(p.name, true);
+      }).catch(fail);
+    };
+    $('#fPhase').onchange = function (e) { state.filterPhase = e.target.value; renderPool(); };
+    $('#fStatus').onchange = function (e) { state.filterStatus = e.target.value; renderPool(); };
+    $$('#poolBox select[data-assign]').forEach(function (s) {
+      s.onchange = function () { call('api_assign', v.draft.id, s.dataset.assign, s.value).then(function (nv) { renderView(nv); toast('Saved.'); }).catch(fail); };
+    });
+    $$('#poolBox select[data-hand]').forEach(function (s) {
+      s.onchange = function () {
+        var was = s.dataset.was;
+        if (!s.value) return;
+        if (!confirm((was ? 'Change ' + s.dataset.label + ' from “' + was + '” to “' : 'Assign ' + s.dataset.label + ' “') +
+          s.value + '”? This is logged.')) { s.value = was; return; }
+        call('api_handAssign', v.draft.id, s.dataset.hand, s.value)
+          .then(function (nv) { renderView(nv); toast('Saved.'); })
+          .catch(function (e) { s.value = was; fail(e); });
+      };
+    });
+    var ov = $('#override');
+    if (ov) ov.onclick = function () {
+      if (!confirm('Override for ' + p.name + ': unresolved struck-out students join the random No Preference fill. This is logged.')) return;
+      call('api_override', v.draft.id, p.name).then(renderView).catch(fail);
+    };
+  }
+
+  function doLock(acceptNT) {
+    var v = state.view;
+    if (!acceptNT && !confirm('Lock “' + v.draft.name + '”? This writes final Results and the AuditLog.')) return;
+    call('api_lock', v.draft.id, acceptNT).then(function (lv) { renderView(lv); refreshDrafts(); toast('Locked.'); }).catch(function (e) {
+      var m = (e && e.message) || String(e);
+      var nt = m.match(/NEEDS_TEACHER:(\d+)/);
+      if (nt) { if (confirm(nt[1] + ' students still say “Needs teacher” (no open items left). Lock anyway?')) doLock(true); return; }
+      fail(e);
+    });
+  }
+
+  function lockedPools(v) {
+    var seen = {}, out = [];
+    v.rows.forEach(function (r) { if (r.period && !seen[r.period]) { seen[r.period] = 1; out.push(r.period); } });
+    return out.sort();
+  }
+
+  function renderLocked(v) {
+    var d = v.draft;
+    app.innerHTML = '<div class="glass pad"><div class="row" style="align-items:center"><div><h1>' + esc(d.name) + '</h1><span class="chip Locked">Locked</span> ' +
+      '<span class="small muted">Seed ' + esc(d.seed) + (d.settings.lockedAt ? ' · ' + esc(new Date(d.settings.lockedAt).toLocaleString()) : '') + '</span></div>' +
+      '<div class="shrink btns" style="margin:0"><button class="btn primary" id="copy"><i class="ti ti-copy"></i> Copy for Sheets</button>' +
+      '<select id="lockedPool" style="width:auto">' + opts(lockedPools(v), state.poolTab) + '</select>' +
+      '<button class="btn ghost" id="present"><i class="ti ti-presentation"></i> Present</button>' +
+      '<button class="btn ghost" id="unlock"><i class="ti ti-lock-open"></i> Unlock</button></div></div>' +
+      '<label>Label | Period | Item (no header row; paste into Google Sheets)</label><textarea id="copyText" readonly>' + esc(v.copyText) + '</textarea></div>' +
+      '<div class="glass pad"><p class="small muted">To change someone’s item, Unlock, use the dropdown, then Lock again.</p><div class="solid"><table><tr><th>Student</th><th>Period</th><th>Item</th><th>Rank</th><th>Phase</th></tr>' +
+      v.rows.map(function (r) { return '<tr><td>' + esc(r.label) + '</td><td>' + esc(r.period) + '</td><td>' + esc(r.item || r.status) + '</td><td>' + esc(r.rank) + '</td><td>' + esc(r.phase) + '</td></tr>'; }).join('') +
+      '</table></div></div>';
+    $('#present').onclick = function () {
+      var sel = $('#lockedPool');
+      if (!sel || !sel.value) return toast('No periods found in the results.', true);
+      state.poolTab = sel.value;
+      present(sel.value);
+    };
+    $('#copy').onclick = function () {
+      var ta = $('#copyText'); ta.select();
+      (navigator.clipboard ? navigator.clipboard.writeText(ta.value) : Promise.reject()).then(function () { toast('Copied ' + v.rows.length + ' rows.'); })
+        .catch(function () { document.execCommand('copy'); toast('Copied.'); });
+    };
+    $('#unlock').onclick = function () {
+      if (!confirm('Unlock? Results rows are cleared until you lock again. This is logged.')) return;
+      call('api_unlock', d.id).then(function (nv) { state.draft.status = 'Previewed'; renderView(nv); refreshDrafts(); }).catch(fail);
+    };
+  }
+
+  // ---------- start ----------
+  refreshDrafts().then(function (b) {
+    if (b.drafts.length) openDraft(b.drafts[0].id);
+    else { state.step = 1; renderWizard(); }
+  }).catch(function (e) {
+    app.innerHTML = '<div class="glass pad"><h2>Kleros couldn’t start</h2><p class="muted">' + esc(e.message || e) + '</p></div>';
+  });
+})();
+</script>

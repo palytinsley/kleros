@@ -1,0 +1,932 @@
+<script>
+/**
+ * Presentation mode: a full-screen reveal of one pool's draft, for the projector.
+ *
+ * It only ever *reads* a draft that was already computed (api_showData) and never
+ * runs, re-rolls or changes one. The reveal builds the final board as it goes, in
+ * three tiers (hero card, medium card, rapid fill). Projector rules: near-black, very
+ * large type, no blur or glass; the drama is motion, scale, colour and synthesized sound.
+ */
+window.KlerosShow = (function () {
+  'use strict';
+
+  // ---------- TUNE THE SHOW HERE ----------
+  // All times are at the default speed (BASE_SPEED_MS). The Speed dropdown scales
+  // the holds and the stagger: 2s runs twice as fast, 8s twice as slow.
+  var CONFIG = {
+    TIER1_COUNT: 1,           // opening picks that take the whole screen
+    TIER2_COUNT: 2,           // next picks, as a medium card
+    TIER1_HOLD_MS: 4000,      // hold once the card has fully appeared
+    TIER2_HOLD_MS: 2000,
+    CASCADE_STAGGER_MS: 600,  // gap between rapid-fill rows
+    TIER1_ENTRANCE_MS: 1500,  // pick number, name, case, rank landing in turn
+    TIER2_ENTRANCE_MS: 600,
+    FLY_MS: 700,              // card shrinking into its board row
+    FOLLOWUP_POLL_MS: 5000,   // how often the finished board checks for follow-up picks
+    BASE_SPEED_MS: 4000,
+    BOARD_COLUMNS: 2,
+    TIER1_CONFETTI: 140,
+    TIER2_CONFETTI: 36
+  };
+
+  var reducedMq = window.matchMedia ? window.matchMedia('(prefers-reduced-motion: reduce)') : null;
+  function reducedMotion() { return !!(reducedMq && reducedMq.matches); }
+
+  function esc(s) { return String(s == null ? '' : s).replace(/[&<>"']/g, function (c) { return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]; }); }
+  function store(k, v) {
+    try { if (v === undefined) return localStorage.getItem('kleros.' + k); localStorage.setItem('kleros.' + k, v); } catch (e) {}
+    return null;
+  }
+
+  // ---------- sound: Web Audio only, no files, no external services ----------
+  var Sound = (function () {
+    var ctx = null, noiseBuf = null;
+    var muted = store('mute') === '1';
+    function unlock() {
+      if (!ctx) {
+        var AC = window.AudioContext || window.webkitAudioContext;
+        if (!AC) return null;
+        try { ctx = new AC(); } catch (e) { ctx = null; }
+      }
+      if (ctx && ctx.state === 'suspended' && ctx.resume) { try { ctx.resume(); } catch (e) {} }
+      return ctx;
+    }
+    function ok() { return !muted && unlock(); }
+    function noise() {
+      if (!noiseBuf) {
+        noiseBuf = ctx.createBuffer(1, ctx.sampleRate, ctx.sampleRate);
+        var d = noiseBuf.getChannelData(0);
+        for (var i = 0; i < d.length; i++) d[i] = Math.random() * 2 - 1;
+      }
+      return noiseBuf;
+    }
+    /** One oscillator with an attack/decay envelope. */
+    function tone(f0, f1, dur, peak, type, delay) {
+      if (!ok()) return;
+      var t = ctx.currentTime + (delay || 0);
+      var o = ctx.createOscillator(), g = ctx.createGain();
+      o.type = type || 'sine';
+      o.frequency.setValueAtTime(f0, t);
+      if (f1 && f1 !== f0) o.frequency.exponentialRampToValueAtTime(Math.max(20, f1), t + dur);
+      g.gain.setValueAtTime(0.0001, t);
+      g.gain.exponentialRampToValueAtTime(peak, t + Math.min(0.03, dur / 3));
+      g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+      o.connect(g); g.connect(ctx.destination);
+      o.start(t); o.stop(t + dur + 0.02);
+    }
+    function hiss(dur, peak, freq, q, delay, rise) {
+      if (!ok()) return;
+      var t = ctx.currentTime + (delay || 0);
+      var s = ctx.createBufferSource(); s.buffer = noise(); s.loop = true;
+      var f = ctx.createBiquadFilter(); f.type = 'bandpass'; f.frequency.value = freq || 1800; f.Q.value = q || 1;
+      var g = ctx.createGain();
+      g.gain.setValueAtTime(0.0001, t);
+      if (rise) {
+        g.gain.exponentialRampToValueAtTime(peak, t + dur * 0.92);
+        g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+      } else {
+        g.gain.exponentialRampToValueAtTime(peak, t + 0.01);
+        g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+      }
+      s.connect(f); f.connect(g); g.connect(ctx.destination);
+      s.start(t); s.stop(t + dur + 0.02);
+    }
+    return {
+      unlock: unlock,
+      isMuted: function () { return muted; },
+      toggle: function () { muted = !muted; store('mute', muted ? '1' : '0'); if (!muted) unlock(); return muted; },
+      tick: function (i) { tone(520 + i * 70, 520 + i * 70, 0.1, 0.25, 'square'); tone(1040, 900, 0.06, 0.08, 'triangle'); },
+      go: function () { [0, 0.1, 0.2].forEach(function (d, k) { tone(392 * Math.pow(2, k / 3), 0, 0.22, 0.2, 'triangle', d); }); },
+      roll: function (dur) { hiss(dur || 0.8, 0.1, 900, 0.8, 0, true); tone(70, 110, dur || 0.8, 0.08, 'sawtooth'); },
+      whoosh: function () { hiss(0.22, 0.07, 2600, 0.7); },
+      blip: function () { tone(660, 880, 0.09, 0.07, 'triangle'); },
+      hit: function (big) {
+        tone(140, 48, big ? 0.7 : 0.45, big ? 0.42 : 0.3, 'sine');
+        hiss(big ? 0.4 : 0.22, big ? 0.16 : 0.1, 3200, 0.6);
+        if (big) [0, 4, 7, 12].forEach(function (semi, k) { tone(523.25 * Math.pow(2, semi / 12), 0, 0.5, 0.14, 'triangle', 0.05 * k); });
+        else tone(523.25, 0, 0.26, 0.12, 'triangle', 0.02);
+      },
+      buzz: function () { tone(196, 160, 0.3, 0.2, 'square'); tone(147, 120, 0.42, 0.16, 'square', 0.06); },
+      flourish: function () {
+        [0, 4, 7, 12, 16, 19, 24].forEach(function (semi, k) {
+          tone(392 * Math.pow(2, semi / 12), 0, 0.55, 0.13, 'triangle', 0.075 * k);
+        });
+        tone(98, 60, 1.1, 0.3, 'sine');
+        hiss(0.9, 0.12, 5000, 0.5, 0.1);
+      }
+    };
+  })();
+
+  // ---------- confetti: canvas, no libraries ----------
+  var Fx = (function () {
+    var cv = null, cx = null, parts = [], raf = null, dpr = 1;
+    var COLORS = ['#c05cff', '#ff9a4d', '#e0709e', '#2fd3c4', '#ffffff'];
+    function attach(c) { cv = c; cx = c.getContext('2d'); size(); }
+    function size() {
+      if (!cv) return;
+      dpr = Math.min(2, window.devicePixelRatio || 1);
+      cv.width = Math.floor(cv.clientWidth * dpr); cv.height = Math.floor(cv.clientHeight * dpr);
+    }
+    function burst(n, x, y, power) {
+      if (!cv || reducedMotion()) return;
+      var w = cv.width, h = cv.height;
+      x = x == null ? w / 2 : x * w; y = y == null ? h * 0.52 : y * h;
+      power = (power || 1) * dpr;
+      for (var i = 0; i < n; i++) {
+        var a = Math.random() * Math.PI * 2, sp = (3 + Math.random() * 11) * power;
+        parts.push({ x: x, y: y, vx: Math.cos(a) * sp, vy: Math.sin(a) * sp - 4 * power,
+          w: (5 + Math.random() * 9) * dpr, h: (3 + Math.random() * 5) * dpr,
+          rot: Math.random() * 6.28, vr: (Math.random() - 0.5) * 0.4,
+          c: COLORS[(Math.random() * COLORS.length) | 0], life: 1 });
+      }
+      if (!raf) raf = requestAnimationFrame(loop);
+    }
+    function rain(n) {
+      if (!cv || reducedMotion()) return;
+      for (var i = 0; i < n; i++) {
+        parts.push({ x: Math.random() * cv.width, y: -20 * dpr - Math.random() * cv.height * 0.5,
+          vx: (Math.random() - 0.5) * 2 * dpr, vy: (2 + Math.random() * 3) * dpr,
+          w: (5 + Math.random() * 9) * dpr, h: (3 + Math.random() * 5) * dpr,
+          rot: Math.random() * 6.28, vr: (Math.random() - 0.5) * 0.3,
+          c: COLORS[(Math.random() * COLORS.length) | 0], life: 1 });
+      }
+      if (!raf) raf = requestAnimationFrame(loop);
+    }
+    function loop() {
+      raf = null;
+      if (!cx) return;
+      cx.clearRect(0, 0, cv.width, cv.height);
+      var g = 0.16 * dpr;
+      parts = parts.filter(function (p) {
+        p.vy += g; p.vx *= 0.995; p.vy *= 0.995;
+        p.x += p.vx; p.y += p.vy; p.rot += p.vr;
+        if (p.y > cv.height + 40 * dpr) p.life = 0;
+        if (p.life > 0) {
+          cx.save(); cx.translate(p.x, p.y); cx.rotate(p.rot);
+          cx.fillStyle = p.c; cx.globalAlpha = Math.min(1, p.life);
+          cx.fillRect(-p.w / 2, -p.h / 2, p.w, p.h); cx.restore();
+        }
+        return p.life > 0;
+      });
+      if (parts.length) raf = requestAnimationFrame(loop);
+      else cx.clearRect(0, 0, cv.width, cv.height);
+    }
+    function clear() { parts = []; if (cx && cv) cx.clearRect(0, 0, cv.width, cv.height); }
+    return { attach: attach, size: size, burst: burst, rain: rain, clear: clear };
+  })();
+
+  // ---------- QR (client-side, jsDelivr; falls back to the plain URL) ----------
+  var qrLoad = null;
+  function loadQr() {
+    if (qrLoad) return qrLoad;
+    qrLoad = new Promise(function (resolve) {
+      if (typeof window.qrcode === 'function') return resolve(true);
+      var s = document.createElement('script');
+      s.src = 'https://cdn.jsdelivr.net/npm/qrcode-generator@1.4.4/qrcode.js';
+      s.onload = function () { resolve(typeof window.qrcode === 'function'); };
+      s.onerror = function () { resolve(false); };
+      document.head.appendChild(s);
+      setTimeout(function () { resolve(typeof window.qrcode === 'function'); }, 6000);
+    });
+    return qrLoad;
+  }
+  function qrHtml(url) {
+    try {
+      var q = window.qrcode(0, 'M');
+      q.addData(url); q.make();
+      return '<div class="qrcard">' + q.createSvgTag({ cellSize: 8, margin: 8, scalable: true,
+        alt: 'QR code to the Kleros student page' }) + '</div>';
+    } catch (e) { return ''; }
+  }
+
+  // ---------- state ----------
+  // phase: pre | count | reveal | finale. During a reveal, S.step says what is on
+  // screen (hero | fly | cascade) and S.idx counts the rows already on the board.
+  var S = {
+    data: null, act: 1, idx: 0, step: '', cur: 0,
+    speed: 4000, playing: true, phase: 'pre', open: false, showRank: store('showrank') !== '0',
+    poll: null, onExit: null, fsNote: false
+  };
+  var root = null, stage = null, bar = null, prog = null, canvas = null, hideTimer = null;
+  var board = null, rows = [], hero = null, flight = null, cues = [], sizer = null;
+  var sched = { t: null, fn: null, due: 0, left: 0 };
+
+  function at(ms, fn) {
+    clearTimeout(sched.t);
+    sched.fn = fn; sched.left = ms; sched.due = Date.now() + ms;
+    if (S.playing) sched.t = setTimeout(fire, ms);
+  }
+  function fire() { var f = sched.fn; sched.fn = null; sched.t = null; if (f) f(); }
+  function clearSched() { clearTimeout(sched.t); sched.t = null; sched.fn = null; }
+  /** Fire-and-forget sound and confetti cues; dropped as soon as the step is skipped. */
+  function cue(ms, fn) { cues.push(setTimeout(fn, ms)); }
+  function clearCues() { cues.forEach(clearTimeout); cues = []; }
+  function pause() {
+    if (!S.playing) return;
+    S.playing = false;
+    clearTimeout(sched.t); sched.t = null;
+    sched.left = Math.max(0, sched.due - Date.now());
+    paintBar();
+  }
+  function play() {
+    if (S.playing) return;
+    S.playing = true;
+    if (sched.fn) { sched.due = Date.now() + sched.left; sched.t = setTimeout(fire, sched.left); }
+    paintBar();
+  }
+
+  // ---------- shell ----------
+  function build() {
+    if (root) return;
+    root = document.createElement('div');
+    root.id = 'show';
+    root.innerHTML =
+      '<div class="ambient" aria-hidden="true"><i class="b1"></i><i class="b2"></i><i class="b3"></i>' +
+        '<i class="b4"></i><span class="shade"></span><span class="grain"></span></div>' +
+      '<canvas class="fx"></canvas>' +
+      '<div class="corner"></div>' +
+      '<div class="stage"></div>' +
+      '<div class="progress"></div>' +
+      '<div class="bar"></div>';
+    document.body.appendChild(root);
+    stage = root.querySelector('.stage');
+    bar = root.querySelector('.bar');
+    prog = root.querySelector('.progress');
+    canvas = root.querySelector('canvas.fx');
+    Fx.attach(canvas);
+    window.addEventListener('resize', function () { Fx.size(); fitBoard(); });
+    if (window.ResizeObserver) sizer = new ResizeObserver(fitBoard);
+    root.addEventListener('click', function (e) {
+      if (e.target.closest('.bar') || e.target.closest('button') || e.target.closest('label')) return;
+      advance();
+    });
+    root.addEventListener('mousemove', wake);
+    document.addEventListener('keydown', onKey, true);
+    document.addEventListener('fullscreenchange', paintBar);
+    root.classList.toggle('norank', !S.showRank);
+  }
+
+  function onKey(e) {
+    if (!S.open) return;
+    if (e.key === 'Escape') { if (!document.fullscreenElement) { close(); e.preventDefault(); } return; }
+    if (e.key === ' ' || e.key === 'ArrowRight' || e.key === 'ArrowDown' || e.key === 'Enter' || e.key === 'PageDown') {
+      e.preventDefault(); e.stopPropagation(); advance(); return;
+    }
+    if (e.key === 'p' || e.key === 'P') { e.preventDefault(); S.playing ? pause() : play(); return; }
+    if (e.key === 'm' || e.key === 'M') { e.preventDefault(); toggleMute(); return; }
+    if (e.key === 'e' || e.key === 'E') { e.preventDefault(); skipToEnd(); return; }
+    if (e.key === 'f' || e.key === 'F') { e.preventDefault(); toggleFs(); }
+  }
+
+  function wake() {
+    root.classList.remove('hidecursor');
+    bar.classList.remove('hide');
+    clearTimeout(hideTimer);
+    hideTimer = setTimeout(function () {
+      if (S.phase === 'reveal' || S.phase === 'count') { bar.classList.add('hide'); root.classList.add('hidecursor'); }
+    }, 2600);
+  }
+
+  function paintBar() {
+    var fs = !!document.fullscreenElement;
+    bar.innerHTML =
+      '<button data-a="play" title="Pause / play (P)"><i class="ti ' + (S.playing ? 'ti-player-pause' : 'ti-player-play') + '"></i></button>' +
+      '<button data-a="next" title="Next (space)"><i class="ti ti-player-track-next"></i></button>' +
+      '<button data-a="end" title="Skip to the end (E)"><i class="ti ti-player-skip-forward"></i> End</button>' +
+      '<span class="sep"></span>' +
+      '<label>Speed</label><select data-a="speed">' +
+      speedOptions().map(function (ms) {
+        return '<option value="' + ms + '"' + (ms === S.speed ? ' selected' : '') + '>' + (ms / 1000) + 's</option>';
+      }).join('') + '</select>' +
+      '<button data-a="rank" class="' + (S.showRank ? 'on' : '') + '" title="Show the rank each student got">#</button>' +
+      '<button data-a="mute" class="' + (Sound.isMuted() ? '' : 'on') + '" title="Mute (M)"><i class="ti ' +
+        (Sound.isMuted() ? 'ti-volume-off' : 'ti-volume') + '"></i></button>' +
+      '<span class="sep"></span>' +
+      '<button data-a="fs" title="Full screen (F)"><i class="ti ' + (fs ? 'ti-minimize' : 'ti-maximize') + '"></i></button>' +
+      '<button data-a="close" title="Leave presentation (Esc)"><i class="ti ti-x"></i></button>';
+    Array.prototype.forEach.call(bar.querySelectorAll('[data-a]'), function (el) {
+      var a = el.getAttribute('data-a');
+      if (a === 'speed') { el.onchange = function () { S.speed = Number(el.value); }; return; }
+      el.onclick = function (ev) {
+        ev.stopPropagation();
+        if (a === 'play') { S.playing ? pause() : play(); }
+        else if (a === 'next') advance();
+        else if (a === 'end') skipToEnd();
+        else if (a === 'rank') toggleRank();
+        else if (a === 'mute') toggleMute();
+        else if (a === 'fs') toggleFs();
+        else if (a === 'close') close();
+      };
+    });
+  }
+  function toggleMute() { Sound.toggle(); paintBar(); }
+  /** Live: applies to the card on screen and every board row already placed. */
+  function toggleRank() {
+    S.showRank = !S.showRank;
+    store('showrank', S.showRank ? '1' : '0');
+    root.classList.toggle('norank', !S.showRank);
+    fitBoard();
+    paintBar();
+  }
+  /** The saved "seconds" setting may not be one of the presets; keep it selectable. */
+  function speedOptions() {
+    var list = [2000, 3000, 4000, 6000, 8000];
+    if (list.indexOf(S.speed) < 0) list.push(S.speed);
+    return list.sort(function (a, b) { return a - b; });
+  }
+
+  function toggleFs() {
+    var el = root;
+    if (document.fullscreenElement) {
+      var ex = document.exitFullscreen || document.webkitExitFullscreen;
+      if (ex) { try { ex.call(document); } catch (e) {} }
+      return;
+    }
+    var fn = el.requestFullscreen || el.webkitRequestFullscreen || el.msRequestFullscreen;
+    if (!fn) return fsFallback();
+    try {
+      var p = fn.call(el);
+      if (p && p.catch) p.catch(fsFallback);
+    } catch (e) { fsFallback(); }
+  }
+  function fsFallback() {
+    if (S.fsNote) return;
+    S.fsNote = true;
+    note('Full screen was blocked inside this frame. The show already fills the window — press F11 for true full screen.');
+  }
+  function note(msg) {
+    var t = document.getElementById('toast');
+    if (!t) return;
+    t.textContent = msg; t.className = 'toast'; t.hidden = false;
+    clearTimeout(note._t); note._t = setTimeout(function () { t.hidden = true; }, 8000);
+  }
+
+  // ---------- sequences ----------
+  function seq() { return (S.act === 1 ? S.data.act1 : S.data.act2) || []; }
+  /** The seed is part of the key, so a re-roll never offers to resume the old order. */
+  function progKey(act) { return 'show.' + S.data.draft.id + '.' + S.data.draft.seed + '.' + S.data.pool + '.a' + (act || S.act); }
+  function saveProgress() { store(progKey(), String(S.idx)); }
+  function savedProgress(act) {
+    var n = Number(store(progKey(act)) || 0);
+    return isNaN(n) ? 0 : n;
+  }
+
+  function corner(extra) {
+    root.querySelector('.corner').innerHTML = '<b>' + esc(S.data.draft.name) + '</b><br>' + esc(S.data.pool) +
+      (extra ? ' · ' + esc(extra) : '');
+  }
+  function setProgress(done, total) { prog.style.width = total ? Math.round((done / total) * 100) + '%' : '0'; }
+
+  // ---------- pre-show ----------
+  function preShow(msg) {
+    S.phase = 'pre';
+    clearSched();
+    clearCues();
+    stopPoll();
+    dropBoard();
+    Fx.clear();
+    corner(S.act === 2 ? 'final fill' : '');
+    var list = seq();
+    var resume = savedProgress(S.act);
+    var canResume = resume > 0 && resume < list.length;
+    var counts = S.act === 1
+      ? list.filter(function (e) { return e.kind === 'pick' || e.kind === 'lockedin'; }).length + ' picks · ' +
+        list.filter(function (e) { return e.kind === 'struck'; }).length + ' needing a follow-up pick'
+      : list.filter(function (e) { return e.kind === 'followup' || e.kind === 'teacher'; }).length + ' follow-up picks · ' +
+        list.filter(function (e) { return e.kind === 'fill'; }).length + ' surprise-me fills';
+    var hasFinal = S.data.finalRevealed && (S.data.act2 || []).length;
+    stage.innerHTML = '<div class="pre">' +
+      '<div class="period">' + esc(S.data.pool) + (S.act === 2 ? ' · final fill' : '') + '</div>' +
+      '<h1>' + esc(S.data.draft.name) + '</h1>' +
+      (msg ? '<p class="note">' + esc(msg) + '</p>' : '') +
+      '<div class="btnrow"><button class="go" data-a="go">' + (canResume ? 'RESUME' : 'GO') + '</button></div>' +
+      '<div class="btnrow">' +
+        (hasFinal ? '<button class="ghostbtn" data-a="final">Show final board</button>' : '') +
+        (canResume ? '<button class="ghostbtn" data-a="restart">Start over from pick 1</button>' : '') +
+        '<button class="ghostbtn" data-a="fs"><i class="ti ti-maximize"></i> Full screen</button>' +
+        '<button class="ghostbtn" data-a="close">Leave</button></div>' +
+      '<p class="meta">' + esc(counts) + ' · about ' + estimateSeconds(list) + 's · space or click to skip ahead' +
+        (canResume ? ' · resuming at reveal ' + (resume + 1) : '') + '</p>' +
+      '</div>';
+    setProgress(0, 1);
+    stage.querySelector('[data-a=go]').onclick = function (e) {
+      e.stopPropagation();
+      Sound.unlock();
+      start(canResume ? resume : 0);
+    };
+    var fin = stage.querySelector('[data-a=final]');
+    if (fin) fin.onclick = function (e) { e.stopPropagation(); Sound.unlock(); S.act = 2; skipToEnd(); };
+    var rs = stage.querySelector('[data-a=restart]');
+    if (rs) rs.onclick = function (e) { e.stopPropagation(); Sound.unlock(); start(0); };
+    stage.querySelector('[data-a=fs]').onclick = function (e) { e.stopPropagation(); toggleFs(); };
+    stage.querySelector('[data-a=close]').onclick = function (e) { e.stopPropagation(); close(); };
+    wake();
+    paintBar();
+  }
+
+  function start(from) {
+    dropBoard();
+    S.idx = from;
+    S.playing = true;
+    countdown(S.act === 1 ? S.data.settings.countdownSeconds : S.data.settings.finalCountdownSeconds);
+  }
+
+  function countdown(n) {
+    S.phase = 'count';
+    var i = Math.max(1, Math.min(10, Number(n) || 5));
+    var total = i;
+    function tick() {
+      if (i <= 0) {
+        stage.innerHTML = '<div class="count word">DRAFT!</div>';
+        Sound.go();
+        at(700, beginReveal);
+        return;
+      }
+      stage.innerHTML = '<div class="count">' + i + '</div>';
+      Sound.tick(total - i);
+      i--;
+      at(1000, tick);
+    }
+    wake();
+    tick();
+  }
+  function skipCountdown() { clearSched(); beginReveal(); }
+
+  // ---------- tiers ----------
+  /**
+   * 1 = full-screen card, 2 = medium card, 3 = straight onto the board.
+   * The final fill and locked-in students never get a card.
+   */
+  function tierOf(i) {
+    var list = seq();
+    if (S.act !== 1 || list[i].kind === 'lockedin') return 3;
+    var n = list.slice(0, i).filter(function (e) { return e.kind !== 'lockedin'; }).length;
+    if (n < CONFIG.TIER1_COUNT) return 1;
+    return n < CONFIG.TIER1_COUNT + CONFIG.TIER2_COUNT ? 2 : 3;
+  }
+  function pace() { return S.speed / CONFIG.BASE_SPEED_MS; }
+  function estimateSeconds(list) {
+    var ms = 0;
+    list.forEach(function (e, i) {
+      var t = tierOf(i);
+      if (t === 3) ms += CONFIG.CASCADE_STAGGER_MS * pace();
+      else ms += CONFIG['TIER' + t + '_ENTRANCE_MS'] + CONFIG['TIER' + t + '_HOLD_MS'] * pace() + CONFIG.FLY_MS;
+    });
+    var count = S.act === 1 ? S.data.settings.countdownSeconds : S.data.settings.finalCountdownSeconds;
+    return Math.round(ms / 1000 + Number(count || 0) + 0.7);
+  }
+
+  function kindLabel(e) {
+    if (e.kind === 'lockedin') return 'Locked in';
+    return 'Pick ' + (e.pos || '');
+  }
+  function rankLabel(e) {
+    if (e.kind === 'struck') return 'none of their five were open';
+    return e.rank ? 'their #' + e.rank : '';
+  }
+  /** Item text with its difficulty asterisks kept on the same line as the last word. */
+  function itemHtml(item) { return esc(item).replace(/ (\*+)$/, '&nbsp;$1'); }
+
+  // ---------- the board ----------
+  /**
+   * One slot per student, laid out up front so nothing moves as rows arrive. Draft
+   * order runs down column 1, then column 2. The final fill starts from the draft
+   * board: struck-out rows are filled where they sit, everyone else is appended.
+   */
+  function boardModel() {
+    var slots = (S.data.act1 || []).map(function (e) { return { entry: e }; });
+    var targets = [];
+    if (S.act === 1) {
+      targets = slots.slice();
+    } else {
+      (S.data.act2 || []).forEach(function (e) {
+        var slot = slots.filter(function (s) {
+          return s.entry && s.entry.kind === 'struck' && !s.next && s.entry.label === e.label;
+        })[0];
+        if (slot) slot.next = e;
+        else { slot = { entry: null, next: e }; slots.push(slot); }
+        targets.push(slot);
+      });
+    }
+    return { slots: slots, targets: targets };
+  }
+
+  function fillRow(el, e) {
+    var kind = e.kind === 'fill' ? 'np' : (e.kind === 'followup' || e.kind === 'teacher') ? 'fu' :
+      e.kind === 'struck' ? 'wait' : e.kind === 'npwait' ? 'np' : '';
+    el.className = 'brow in ' + kind;
+    el.innerHTML = '<b>' + esc(e.label) + '</b><span>' +
+      (e.kind === 'struck' ? 'needs a follow-up pick' :
+        e.kind === 'npwait' ? 'surprise me: in the final fill' : itemHtml(e.item)) + '</span>' +
+      (e.rank && e.kind === 'pick' ? '<em>#' + esc(e.rank) + '</em>' : '');
+    fitRow(el);
+  }
+
+  function buildBoard() {
+    var model = boardModel();
+    var size = Math.max(model.slots.length, Number(S.data.totals && S.data.totals.students) || 0);
+    var perColumn = Math.max(1, Math.ceil(size / CONFIG.BOARD_COLUMNS));
+    var head = S.act === 1 ? 'The board so far' : 'Final board · ' + S.data.pool;
+    stage.innerHTML = '<div class="show-board">' +
+      '<div class="main"><div class="title"><h2>' + esc(head) + '</h2>' +
+        (S.act === 2 ? '<span class="chip">Filling remaining cases</span>' : '') + '</div>' +
+      '<div class="board" style="grid-template-columns:repeat(' + CONFIG.BOARD_COLUMNS + ',minmax(0,1fr));' +
+        'grid-template-rows:repeat(' + perColumn + ',minmax(0,1fr));max-height:' + (perColumn * 76) + 'px">' +
+        model.slots.map(function () { return '<div class="brow"></div>'; }).join('') + '</div>' +
+      '<p class="note foot">&nbsp;</p><div class="unpicked" hidden></div></div>' +
+      '<div class="side" id="showSide"></div></div>';
+    board = stage.querySelector('.board');
+    var els = board.querySelectorAll('.brow');
+    // Rows already on the board before this act starts (the draft, during the final fill).
+    model.slots.forEach(function (s, i) {
+      s.el = els[i];
+      if (S.act === 2 && s.entry) fillRow(s.el, s.entry);
+    });
+    rows = model.targets.map(function (s) { return s.el; });
+    fitBoard();
+    if (sizer) sizer.observe(board);
+  }
+  function dropBoard() {
+    clearHero();
+    if (sizer) sizer.disconnect();
+    board = null; rows = [];
+  }
+
+  /** Type size follows the row height and column width, so a full period never scrolls. */
+  function fitBoard() {
+    if (!board || !board.clientHeight) return;
+    var lines = board.style.gridTemplateRows.match(/repeat\((\d+)/);
+    var rowH = board.clientHeight / (lines ? Number(lines[1]) : 1);
+    var colW = board.clientWidth / CONFIG.BOARD_COLUMNS;
+    board.style.fontSize = Math.max(10, Math.min(30, rowH * 0.46, colW * 0.04)) + 'px';
+    Array.prototype.forEach.call(board.querySelectorAll('.brow.in'), fitRow);
+  }
+  /** A long title may wrap to two lines; shrink that one row if it still will not fit. */
+  function fitRow(el) {
+    var scale = 1;
+    el.style.fontSize = '';
+    while (scale > 0.6 && el.clientHeight && (el.scrollHeight > el.clientHeight + 1 || el.scrollWidth > el.clientWidth + 1)) {
+      scale -= 0.08;
+      el.style.fontSize = scale + 'em';
+    }
+  }
+
+  /** Put entry i on the board. how: 'arrive' (cascade), 'dock' (a card flying in) or '' (instant). */
+  function land(i, how) {
+    var el = rows[i];
+    if (!el) return;
+    fillRow(el, seq()[i]);
+    if (how) el.classList.add(how);
+    S.idx = Math.max(S.idx, i + 1);
+    saveProgress();
+    setProgress(S.idx, seq().length);
+  }
+
+  // ---------- the reveal ----------
+  function beginReveal() {
+    S.phase = 'reveal';
+    S.step = '';
+    buildBoard();
+    for (var i = 0; i < S.idx; i++) land(i, '');
+    setProgress(S.idx, seq().length);
+    wake();
+    showStep(S.idx);
+  }
+
+  function showStep(i) {
+    clearCues();
+    if (i >= seq().length) return finale();
+    S.cur = i;
+    var tier = tierOf(i);
+    var layout = stage.querySelector('.show-board');
+    // The first card has the screen to itself; the board appears as it flies down.
+    layout.classList.toggle('veiled', tier === 1 && i === 0);
+    if (tier === 3) cascade(i); else showHero(i, tier);
+  }
+
+  function cascade(i) {
+    S.step = 'cascade';
+    var e = seq()[i];
+    land(i, 'arrive');
+    if (e.kind === 'struck') Sound.buzz(); else Sound.blip();
+    at(CONFIG.CASCADE_STAGGER_MS * pace(), function () { showStep(i + 1); });
+  }
+
+  function showHero(i, tier) {
+    S.step = 'hero';
+    clearHero();
+    var e = seq()[i];
+    var rank = rankLabel(e);
+    var item = e.kind === 'struck' ? 'Needs a follow-up pick' : itemHtml(e.item);
+    hero = document.createElement('div');
+    hero.className = 'hero tier' + tier;
+    hero.innerHTML = '<div class="reveal ' + e.kind + (e.rank === 1 ? ' first' : '') + '">' +
+      '<div class="pickno">' + esc(kindLabel(e)) + '</div>' +
+      '<div class="who">' + esc(e.label) + '</div>' +
+      '<div class="item">' + item + '</div>' +
+      (rank ? '<div class="rank">' + esc(rank) + '</div>' : '') + '</div>';
+    stage.appendChild(hero);
+    var big = tier === 1;
+    function punch() {
+      if (e.kind === 'struck') return Sound.buzz();
+      Sound.hit(big);
+      var r = hero.firstChild.getBoundingClientRect(), c = canvas.getBoundingClientRect();
+      Fx.burst(big ? CONFIG.TIER1_CONFETTI : CONFIG.TIER2_CONFETTI,
+        (r.left + r.width / 2 - c.left) / c.width, (r.top + r.height / 2 - c.top) / c.height, big ? 1.2 : 0.65);
+    }
+    if (big) {
+      Sound.roll(0.75);
+      cue(450, Sound.whoosh);
+      cue(850, punch);
+    } else {
+      Sound.whoosh();
+      cue(220, punch);
+    }
+    at(CONFIG['TIER' + tier + '_ENTRANCE_MS'] + CONFIG['TIER' + tier + '_HOLD_MS'] * pace(), function () { fly(i); });
+  }
+
+  /** FLIP: shrink the card onto its row's measured box, using transform and opacity only. */
+  function fly(i) {
+    S.step = 'fly';
+    clearCues();
+    var card = hero && hero.firstChild, slot = rows[i];
+    var layout = stage.querySelector('.show-board');
+    layout.classList.remove('veiled');
+    var ms = reducedMotion() ? 0 : CONFIG.FLY_MS;
+    if (card && slot && card.animate && ms) {
+      var from = card.getBoundingClientRect(), to = slot.getBoundingClientRect();
+      var scale = Math.min(to.width / from.width, to.height / from.height);
+      var dx = to.left + to.width / 2 - (from.left + from.width / 2);
+      var dy = to.top + to.height / 2 - (from.top + from.height / 2);
+      flight = card.animate([
+        { transform: 'translate(0,0) scale(1)', opacity: 1 },
+        { opacity: 0.9, offset: 0.65 },
+        { transform: 'translate(' + dx + 'px,' + dy + 'px) scale(' + scale + ')', opacity: 0 }
+      ], { duration: ms, easing: 'cubic-bezier(.55,0,.2,1)', fill: 'forwards' });
+      land(i, 'dock');
+    } else {
+      clearHero();
+      land(i, 'arrive');
+    }
+    at(ms, function () { clearHero(); showStep(i + 1); });
+  }
+  function clearHero() {
+    if (flight) { flight.cancel(); flight = null; }
+    if (hero && hero.parentNode) hero.parentNode.removeChild(hero);
+    hero = null;
+  }
+
+  /** Skip to the next tier step: land the current card, or finish the whole cascade. */
+  function advance() {
+    if (S.phase === 'count') { skipCountdown(); return; }
+    if (S.phase !== 'reveal') return;
+    clearSched();
+    clearCues();
+    var next = S.cur + 1;
+    if (S.step === 'cascade') {
+      while (next < seq().length && tierOf(next) === 3) { land(next, ''); next++; }
+    } else {
+      clearHero();
+      land(S.cur, '');
+      if (rows[S.cur]) rows[S.cur].classList.remove('dock');
+    }
+    showStep(next);
+  }
+  function skipToEnd() {
+    if (S.phase === 'finale' || !S.data || !seq().length) return;
+    clearSched();
+    clearCues();
+    clearHero();
+    if (S.phase !== 'reveal') buildBoard();
+    for (var i = 0; i < seq().length; i++) land(i, '');
+    finale();
+  }
+
+  // ---------- finale: the board is already built; only the side panel arrives ----------
+  function finale() {
+    S.phase = 'finale';
+    clearSched();
+    clearCues();
+    clearHero();
+    S.idx = seq().length;
+    setProgress(1, 1);
+    saveProgress();
+    corner(S.act === 2 ? 'final board' : 'draft complete');
+    var layout = stage.querySelector('.show-board');
+    layout.classList.remove('veiled');
+    layout.classList.add('done');
+    var chip = layout.querySelector('.chip');
+    if (chip) chip.hidden = true;
+    paintFoot();
+    paintUnpicked();
+    Sound.flourish();
+    Fx.burst(120, 0.5, 0.6, 1.4);
+    Fx.rain(70);
+    paintSide();
+    wake();
+  }
+
+  /** The cases nobody has, under the final board. Never before the fill has been revealed. */
+  function paintUnpicked() {
+    var box = stage.querySelector('.unpicked');
+    var list = S.data.unpicked || [];
+    var isFinal = S.act === 2 || !(S.data.act2 || []).length;
+    if (!box || !isFinal || !list.length) return;
+    box.innerHTML = '<h3>Not picked · ' + list.length + '</h3><ul>' +
+      list.map(function (i) { return '<li>' + itemHtml(i) + '</li>'; }).join('') + '</ul>';
+    box.hidden = false;
+    fitBoard();
+  }
+
+  function paintFoot() {
+    var foot = stage.querySelector('.foot');
+    if (!foot || !board) return;
+    var waiting = board.querySelectorAll('.brow.wait').length;
+    foot.textContent = waiting ? waiting + ' student' + (waiting > 1 ? 's' : '') +
+      ' still need' + (waiting > 1 ? '' : 's') + ' a follow-up pick.' : '';
+  }
+
+  /** Fill struck-out rows on the draft board as picks come in. Only changed rows move. */
+  function paintPicks(st) {
+    if (S.act !== 1 || !board) return;
+    var byPos = {}, arrived = false;
+    (st.picks || []).forEach(function (p) { byPos[p.pos] = p; });
+    (S.data.act1 || []).forEach(function (e, i) {
+      var el = rows[i];
+      if (e.kind !== 'struck' || !el) return;
+      var next = byPos[e.pos] ||
+        ((st.done || []).indexOf(e.label) >= 0 ? { kind: 'npwait', label: e.label } : e);
+      var key = next.kind + '|' + (next.item || '');
+      if ((el.getAttribute('data-pick') || 'struck|') === key) return;
+      el.setAttribute('data-pick', key);
+      fillRow(el, next);
+      if (next !== e) { el.classList.add('arrive'); arrived = true; }
+    });
+    if (arrived) Sound.blip();
+    paintFoot();
+  }
+
+  function paintSide() {
+    var side = document.getElementById('showSide');
+    if (!side) return;
+    var url = S.data.studentUrl;
+    var locked = !!S.data.locked;
+    var hasAct2 = (S.data.act2 || []).length > 0;
+    side.innerHTML = (url ? '<div id="qrbox"></div>' : '') +
+      '<div class="qrline">Scan to see your draft</div>' +
+      (url ? '<div class="qrurl">' + esc(url) + '</div>' : '<div class="qrurl">No web app URL yet — set it in Settings.</div>') +
+      // A locked draft is already final: no follow-up round to wait for.
+      (locked || S.act === 2 ? '' : '<div class="counter" id="fuCounter"><span class="lab">Follow-up picks</span><b>—</b></div>') +
+      (S.act === 1 && hasAct2
+        ? '<button class="finalbtn" id="runFill"' + (locked ? '' : ' disabled') + '>' +
+          (locked ? 'Reveal the final fill' : 'Run final fill') + '</button>'
+        : '') +
+      (S.act === 1 && !locked ? '<button class="finalbtn ghost" id="overrideFill" hidden>Override: fill now</button>' : '');
+    if (url) {
+      loadQr().then(function (ok) {
+        var box = document.getElementById('qrbox');
+        if (box) box.innerHTML = ok ? qrHtml(url) : '';
+      });
+    }
+    var btn = document.getElementById('runFill');
+    if (btn && locked) {
+      // Already locked: go straight to the final-fill reveal, nothing to gate.
+      btn.onclick = function (e) { e.stopPropagation(); S.act = 2; preShow('The follow-up picks and the surprise-me fills.'); };
+    } else if (btn) {
+      btn.onclick = function (e) { e.stopPropagation(); runFinalFill(btn); };
+    }
+    if (S.act === 1 && !locked) pollFollowUp();
+  }
+
+  // ---------- follow-up round: live counter, then the final fill ----------
+  function pollFollowUp() {
+    stopPoll();
+    function paint(st) {
+      paintPicks(st);
+      var c = document.getElementById('fuCounter');
+      if (!c) return;
+      c.innerHTML = '<span class="lab">Follow-up picks</span><b>' + st.picked + ' of ' + st.total + ' done</b>' +
+        (st.outstanding.length ? '<div class="names">Still deciding: ' + st.outstanding.map(esc).join(' · ') + '</div>' : '');
+      var btn = document.getElementById('runFill');
+      if (btn) {
+        btn.disabled = !st.ready;
+        btn.textContent = st.ready ? 'Run final fill' : st.outstanding.length + ' still to pick';
+      }
+      // One absent student should not force Ken out of the show to unblock the fill.
+      var ov = document.getElementById('overrideFill');
+      if (ov) {
+        ov.hidden = st.ready || !st.outstanding.length;
+        ov.onclick = function (e) {
+          e.stopPropagation();
+          if (!confirm('Override for ' + S.data.pool + ': the ' + st.outstanding.length +
+            ' student(s) who have not picked join the random fill. This is logged.')) return;
+          ov.disabled = true;
+          google.script.run
+            .withSuccessHandler(function () { ov.disabled = false; pollFollowUp(); })
+            .withFailureHandler(function (err) { ov.disabled = false; note((err && err.message) || String(err)); })
+            .api_override(S.data.draft.id, S.data.pool);
+        };
+      }
+    }
+    function tick() {
+      google.script.run
+        .withSuccessHandler(function (st) {
+          if (S.phase !== 'finale' || S.act !== 1) return;
+          paint(st);
+          S.poll = setTimeout(tick, CONFIG.FOLLOWUP_POLL_MS);
+        })
+        .withFailureHandler(function () { S.poll = setTimeout(tick, 20000); })
+        .api_followUpStatus(S.data.draft.id, S.data.pool);
+    }
+    tick();
+  }
+  function stopPoll() { if (S.poll) { clearTimeout(S.poll); S.poll = null; } }
+
+  function runFinalFill(btn) {
+    btn.disabled = true;
+    btn.textContent = 'Checking…';
+    google.script.run
+      .withSuccessHandler(function (r) {
+        if (!r.ok) {
+          btn.disabled = false; btn.textContent = 'Run final fill';
+          note('Still waiting on ' + r.outstanding.length + ' struck-out student(s): ' + r.outstanding.join(', ') +
+            '. Assign them on the dashboard, or use Override: fill now.');
+          return;
+        }
+        stopPoll();
+        S.data = r.show;
+        S.act = 2;
+        if (!(S.data.act2 || []).length) {
+          btn.disabled = false; btn.textContent = 'Run final fill';
+          note('Nothing left to fill in this period.');
+          S.act = 1;
+          return;
+        }
+        preShow('Follow-up picks and surprise-me fills.');
+      })
+      .withFailureHandler(function (e) {
+        btn.disabled = false; btn.textContent = 'Run final fill';
+        note((e && e.message) || String(e));
+      })
+      .api_finalFill(S.data.draft.id, S.data.pool);
+  }
+
+  // ---------- open / close ----------
+  function open(draftId, pool, onExit, act) {
+    build();
+    S.onExit = onExit || null;
+    S.open = true;
+    S.data = null;
+    S.phase = 'pre';
+    S.act = act === 2 ? 2 : 1;
+    dropBoard();
+    root.querySelector('.corner').innerHTML = '';
+    root.classList.add('on');
+    document.body.style.overflow = 'hidden';
+    stage.innerHTML = '<div class="pre"><h1>Loading the draft…</h1></div>';
+    paintBar();
+    Fx.size();
+    google.script.run
+      .withSuccessHandler(function (data) {
+        S.data = data;
+        S.speed = Math.max(1000, (Number(data.settings.revealSeconds) || 4) * 1000);
+        if (!(S.act === 2 ? data.act2 : data.act1 || []).length) {
+          stage.innerHTML = '<div class="pre"><h1>Nothing to show yet</h1>' +
+            '<p class="note">This period has nothing left to reveal.</p>' +
+            '<div class="btnrow"><button class="ghostbtn" data-a="close">Leave</button></div></div>';
+          stage.querySelector('[data-a=close]').onclick = close;
+          return;
+        }
+        preShow(S.act === 2 ? 'Follow-up picks and surprise-me fills.' : '');
+      })
+      .withFailureHandler(function (e) {
+        stage.innerHTML = '<div class="pre"><h1>Could not load the draft</h1><p class="note">' +
+          esc((e && e.message) || e) + '</p><div class="btnrow"><button class="ghostbtn" data-a="close">Leave</button></div></div>';
+        stage.querySelector('[data-a=close]').onclick = close;
+      })
+      .api_showData(draftId, pool);
+  }
+
+  function close() {
+    clearSched();
+    clearCues();
+    stopPoll();
+    dropBoard();
+    clearTimeout(hideTimer);
+    Fx.clear();
+    S.open = false;
+    S.phase = 'pre';
+    if (document.fullscreenElement) { try { (document.exitFullscreen || document.webkitExitFullscreen).call(document); } catch (e) {} }
+    root.classList.remove('on');
+    document.body.style.overflow = '';
+    stage.innerHTML = '';
+    if (S.onExit) S.onExit();
+  }
+
+  return {
+    open: function (draftId, pool, onExit) { open(draftId, pool, onExit, 1); },
+    openFinal: function (draftId, pool, onExit) { open(draftId, pool, onExit, 2); },
+    close: close
+  };
+})();
+</script>

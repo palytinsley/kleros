@@ -97,6 +97,26 @@ var Engine = (function () {
     return { list: list, repeats: repeats, unknown: unknown, hitSentinel: hitSentinel };
   }
 
+  /**
+   * Follow-up picks (the live round after Phase A) keyed by email or student key.
+   * Accepts 'Item' or {item, at}. An empty item, or the sentinel, means the student
+   * chose No Preference and joins the Phase C fill. Returns {key: {item, at}}.
+   */
+  function normFollowUp(raw, sentinel, idx) {
+    var sent = canon(sentinel || DEFAULT_SENTINEL);
+    var out = {};
+    Object.keys(raw || {}).forEach(function (k) {
+      var v = raw[k];
+      if (v == null) return;
+      var item = str(typeof v === 'object' ? v.item : v).trim();
+      var at = typeof v === 'object' ? str(v.at) : '';
+      var key = normEmail(k);
+      if (!item || canon(item) === sent || canon(item) === 'no preference') out[key] = { item: '', at: at };
+      else out[key] = { item: (idx && idx[canon(item)]) || item, at: at };
+    });
+    return out;
+  }
+
   function toMs(v) {
     if (v == null || v === '') return null;
     if (Object.prototype.toString.call(v) === '[object Date]') return isNaN(v.getTime()) ? null : v.getTime();
@@ -310,7 +330,9 @@ var Engine = (function () {
    *   submissions: [raw from mapSourceRows],
    *   items: [{item, capacity, pool}],
    *   settings: {seed, order:'random'|'timestamp', cutoffMs, sentinel, poolScope:'period'|'shared',
-   *              teacherAssignments:{email:item}, overridePools:{pool:true}, lockedIn:{email:item}}
+   *              teacherAssignments:{email:item}, overridePools:{pool:true}, lockedIn:{email:item},
+   *              followUpPicks:{email:item|{item,at}},
+   *              handEdits:[{key, item, afterFill}]}   // teacher changes from the roster table
    * }
    */
   function runDraft(input) {
@@ -324,6 +346,10 @@ var Engine = (function () {
     var subs = (input.submissions || []).map(function (r) { var o = {}; for (var k in r) o[k] = r[k]; return o; });
     var items = input.items || [];
     var idx = itemIndex(items);
+    var followUp = normFollowUp(S.followUpPicks, sentinel, idx);
+    var handEdits = (S.handEdits || []).map(function (e) {
+      return { key: normEmail(e.key), item: idx[canon(e.item)] || str(e.item), afterFill: !!e.afterFill };
+    });
 
     var accepted = screenSubmissions(subs, S.cutoffMs == null ? null : S.cutoffMs);
 
@@ -448,23 +474,89 @@ var Engine = (function () {
         }
       });
 
-      // Phase B
+      // Hand assignments change one student and nobody else's turn. Those made before the
+      // fill ran apply here, so the item they take is reserved and the one they leave is
+      // open to the follow-up round and the fill. Later ones apply after Phase C.
+      var mine = {};
+      members.forEach(function (s) { mine[s.key] = s; });
+      var edits = handEdits.filter(function (e) { return mine[e.key]; });
+      function resultIndex(key) {
+        for (var i = 0; i < results.length; i++) if (results[i].key === key && results[i].pool === pool) return i;
+        return -1;
+      }
+      function release(key) {
+        var i = resultIndex(key);
+        if (i < 0) return null;
+        var old = results.splice(i, 1)[0];
+        if (old.item) cap[old.item]++;
+        return old;
+      }
+      function handLog(s, before, item, note) {
+        var pos = '';
+        struck.forEach(function (x) { if (x.s === s) pos = x.pos; });
+        log({ pool: pool, period: s.period, email: s.email, phase: 'HandAssigned', orderPosition: pos,
+          choices: s.list, openBefore: before, result: item, note: note });
+      }
+      var held = {};
+      var early = edits.filter(function (e) { return !e.afterFill; });
+      // Release everything first, so one hand move can take the item another one left.
+      var released = early.map(function (e) { return release(e.key); });
+      early.forEach(function (e, i) {
+        var s = mine[e.key], old = released[i], before = openList();
+        if (cap[e.item] > 0) {
+          cap[e.item]--;
+          handLog(s, before, e.item, 'Hand-assigned by teacher' + (old && old.item ? '; was ' + old.item : ''));
+          result(s, e.item, 'HandAssigned', 'Assigned');
+          held[s.key] = true;
+        } else {
+          handLog(s, before, '', 'Hand assignment not open: ' + e.item);
+          if (old) { if (old.item) cap[old.item]--; results.push(old); }
+        }
+      });
+      var pending = struck.filter(function (x) { return !held[x.s.key]; });
+      np = np.filter(function (s) { return !held[s.key]; });
+
+      // Phase B: a teacher assignment first, then the student's own follow-up pick.
+      // A follow-up pick of No Preference moves the student into the Phase C fill.
       var unresolved = [];
-      struck.forEach(function (x) {
+      pending.forEach(function (x) {
         var want = ta[x.s.key] || ta[x.s.email];
+        var fu = followUp[x.s.key] || followUp[x.s.email] || null;
         if (want && cap[want] > 0) {
           var before = openList();
           cap[want]--;
           log({ pool: pool, period: x.s.period, email: x.s.email, phase: 'TeacherAssigned', orderPosition: x.pos,
-            choices: x.s.list, openBefore: before, result: want, note: 'Assigned by teacher' });
+            choices: x.s.list, openBefore: before, result: want,
+            note: 'Assigned by teacher' + (fu ? '; replaces the student’s follow-up pick' : '') });
           result(x.s, want, 'TeacherAssigned', 'Assigned');
-        } else {
-          if (want) {
-            log({ pool: pool, period: x.s.period, email: x.s.email, phase: 'TeacherAssigned', orderPosition: x.pos,
-              choices: x.s.list, openBefore: openList(), result: 'Needs teacher', note: 'Teacher pick no longer open: ' + want });
-          }
-          unresolved.push(x);
+          return;
         }
+        if (want) {
+          log({ pool: pool, period: x.s.period, email: x.s.email, phase: 'TeacherAssigned', orderPosition: x.pos,
+            choices: x.s.list, openBefore: openList(), result: 'Needs teacher', note: 'Teacher pick no longer open: ' + want });
+        }
+        if (!fu) { unresolved.push(x); return; }
+        var at = fu.at ? ' at ' + fu.at : '';
+        if (!fu.item) {
+          log({ pool: pool, period: x.s.period, email: x.s.email, phase: 'FollowUp', orderPosition: x.pos,
+            choices: x.s.list, openBefore: openList(), result: 'No Preference',
+            note: 'Follow-up pick: no preference' + at });
+          x.s.fuNoPref = true;
+          np.push(x.s); // joins the Phase C fill
+          return;
+        }
+        if (cap[fu.item] > 0) {
+          var openB = openList();
+          cap[fu.item]--;
+          log({ pool: pool, period: x.s.period, email: x.s.email, phase: 'FollowUp', orderPosition: x.pos,
+            choices: x.s.list, openBefore: openB, result: fu.item, note: 'Follow-up pick' + at });
+          result(x.s, fu.item, 'FollowUp', 'Assigned');
+          return;
+        }
+        log({ pool: pool, period: x.s.period, email: x.s.email, phase: 'FollowUp', orderPosition: x.pos,
+          choices: x.s.list, openBefore: openList(), result: 'Needs teacher',
+          note: 'Follow-up pick no longer open: ' + fu.item });
+        unresolved.push(x);
       });
       var openAfterB = openList();
       var overridden = !!overrides[pool];
@@ -486,7 +578,9 @@ var Engine = (function () {
         var pick = rng(seed, 'Cpick|' + pool);
         fill.forEach(function (f, i) {
           var open = openList();
-          var note = f.struck ? 'Override fill (struck out)' : (f.s.sub ? 'No preference listed' : 'No submission');
+          var note = f.struck ? 'Override fill (struck out)'
+            : f.s.fuNoPref ? 'Follow-up pick: no preference'
+            : (f.s.sub ? 'No preference listed' : 'No submission');
           if (!open.length) {
             log({ pool: pool, period: f.s.period, email: f.s.email, phase: 'NoPreference', orderPosition: i + 1,
               choices: f.s.list, openBefore: [], result: 'Needs teacher', note: 'No open items left' });
@@ -501,15 +595,171 @@ var Engine = (function () {
         });
       }
 
+      edits.filter(function (e) { return e.afterFill; }).forEach(function (e) {
+        var s = mine[e.key], before = openList();
+        if (!(cap[e.item] > 0)) { handLog(s, before, '', 'Hand assignment not open: ' + e.item); return; }
+        var old = release(e.key);
+        cap[e.item]--;
+        handLog(s, before, e.item, 'Hand-assigned by teacher' + (old && old.item ? '; was ' + old.item : ''));
+        result(s, e.item, 'HandAssigned', 'Assigned');
+      });
+
       poolsOut.push({ name: pool, students: members.length, capacity: totalCap, blocked: blocked,
         overridden: overridden, openAfterB: openAfterB, openNow: openList(),
-        needsTeacher: unresolved.map(function (x) { return x.s.key; }) });
+        needsTeacher: unresolved.map(function (x) { return x.s.key; }),
+        struckOut: struck.map(function (x) { return x.s.key; }),
+        followUp: {
+          total: struck.length,
+          picked: struck.filter(function (x) { return !!(followUp[x.s.key] || followUp[x.s.email]); }).length,
+          outstanding: unresolved.map(function (x) { return x.s.key; })
+        } });
     });
 
     return {
       submissions: subs, students: students, results: results, audit: audit, pools: poolsOut,
       checks: checks, seed: seed
     };
+  }
+
+  // ---------- replay: one student's own path (phase 2 student page) ----------
+  var NON_ITEM_RESULTS = { 'Needs teacher': 1, 'No Preference': 1, '': 1 };
+
+  /** Audit entries carry `email`; engine-internal keys are used when there is no email. */
+  function entryKey(r) { return normEmail(r.key || r.email); }
+
+  function sortByStep(rows) {
+    return rows.slice().sort(function (a, b) { return (Number(a.step) || 0) - (Number(b.step) || 0); });
+  }
+
+  /**
+   * Replay one student's draft path from audit entries.
+   *
+   * audit: [{step, pool, phase, orderPosition, choices[], openBefore[], result, note, key}].
+   * Other students are reported ONLY as pick numbers and phases: this function never
+   * returns another student's name, email, label or choices. The student page shows
+   * exactly what it returns, so keep it that way.
+   */
+  function buildStudentPath(audit, key) {
+    var k = normEmail(key);
+    var rows = sortByStep(audit || []);
+    var mine = rows.filter(function (r) { return entryKey(r) === k; });
+    if (!mine.length) return { found: false, steps: [], choices: [] };
+
+    var pool = str(mine[0].pool);
+    var inPool = rows.filter(function (r) { return str(r.pool) === pool; });
+
+    // Who consumed each item, by step. Pick numbers and phases only.
+    var consumers = {};
+    inPool.forEach(function (r) {
+      var item = str(r.result).trim();
+      if (NON_ITEM_RESULTS[item]) return;
+      (consumers[item] = consumers[item] || []).push({
+        step: Number(r.step) || 0, pos: Number(r.orderPosition) || 0, phase: str(r.phase)
+      });
+    });
+    /** The last claim on `item` before `beforeStep`, as a pick number or a phase. */
+    function takenBy(item, beforeStep) {
+      var best = null;
+      (consumers[item] || []).forEach(function (c) {
+        if (c.step < beforeStep && (!best || c.step > best.step)) best = c;
+      });
+      if (!best) return null;
+      return { pick: best.phase === 'Chooser' && best.pos ? best.pos : null, phase: best.phase };
+    }
+
+    var firstStep = Number(mine[0].step) || 0;
+    var choices = (mine[0].choices || []).map(function (c) { return str(c); });
+    var position = Number(mine[0].orderPosition) || null;
+    var got = '', gotPhase = '';
+    mine.forEach(function (r) {
+      var res = str(r.result).trim();
+      if (!NON_ITEM_RESULTS[res]) { got = res; gotPhase = str(r.phase); }
+    });
+    var choseNoPreference = mine.some(function (r) { return str(r.result).trim() === 'No Preference'; });
+
+    var steps = [];
+    var gotIndex = choices.indexOf(got);
+    var upto = gotIndex >= 0 ? gotIndex : choices.length;
+    var byHand = gotPhase === 'HandAssigned';
+    if (byHand) {
+      // Only what was really taken on their own turn; then the teacher's assignment.
+      var original = '';
+      mine.forEach(function (r) {
+        var res = str(r.result).trim();
+        if (str(r.phase) === 'Chooser' && !NON_ITEM_RESULTS[res]) original = res;
+      });
+      var chose = mine.some(function (r) { return str(r.phase) === 'Chooser'; });
+      upto = !chose ? 0 : original ? choices.indexOf(original) : choices.length;
+    }
+    for (var i = 0; i < upto; i++) {
+      steps.push({ kind: 'taken', rank: i + 1, item: choices[i], by: takenBy(choices[i], firstStep) });
+    }
+    if (byHand) {
+      steps.push({ kind: 'teacher', item: got });
+    } else if (gotIndex >= 0) {
+      steps.push({ kind: 'got', rank: gotIndex + 1, item: got });
+    } else if (!choices.length) {
+      steps.push({ kind: choseNoPreference ? 'followupNoPref' : 'nopref' });
+      if (got) steps.push({ kind: 'fill', item: got });
+    } else if (choseNoPreference) {
+      steps.push({ kind: 'followupNoPref' });
+      if (got) steps.push({ kind: 'fill', item: got });
+    } else if (got) {
+      steps.push({ kind: gotPhase === 'FollowUp' ? 'followup' : gotPhase === 'TeacherAssigned' ? 'teacher' : 'fill', item: got });
+    } else {
+      steps.push({ kind: 'struck' });
+    }
+
+    return {
+      found: true, pool: pool, position: position, choices: choices,
+      item: got, rank: gotIndex >= 0 ? gotIndex + 1 : '', phase: gotPhase,
+      struckOut: !got && choices.length > 0 && !choseNoPreference,
+      noPreference: !choices.length || choseNoPreference,
+      steps: steps
+    };
+  }
+
+  // ---------- replay: the projector reveal sequence ----------
+  /**
+   * Ordered reveal sequence for one pool, from audit entries + {key: label}.
+   * act1 = the draft itself (locked-in, choosers, struck-out beats).
+   * act2 = the follow-up round and the No Preference fill.
+   * Labels only: emails never appear in the output.
+   */
+  function buildShowSequence(audit, labelByKey, pool) {
+    var rows = sortByStep((audit || []).filter(function (r) {
+      return !pool || str(r.pool) === str(pool);
+    }));
+    var labels = labelByKey || {};
+    var act1 = [], resolutions = [], fills = [];
+    var placed = {}; // key -> the entry that shows that student's item
+    rows.forEach(function (r) {
+      var phase = str(r.phase), res = str(r.result).trim();
+      if (phase === 'Event' || phase === 'Override') return;
+      var choices = (r.choices || []).map(function (c) { return str(c); });
+      var rank = res && choices.indexOf(res) >= 0 ? choices.indexOf(res) + 1 : '';
+      var e = {
+        pos: Number(r.orderPosition) || null,
+        label: labels[entryKey(r)] || '(unknown student)',
+        item: NON_ITEM_RESULTS[res] ? '' : res,
+        rank: rank, choiceCount: choices.length, kind: ''
+      };
+      if (phase === 'HandAssigned') {
+        if (!e.item) return;
+        var shown = placed[entryKey(r)];
+        // Already on the board: show the new item in the same row. Otherwise a teacher row.
+        if (shown) { shown.item = e.item; shown.rank = e.rank; }
+        else { e.kind = 'teacher'; resolutions.push(e); placed[entryKey(r)] = e; }
+        return;
+      }
+      if (e.item) placed[entryKey(r)] = e;
+      if (phase === 'Locked-in') { e.kind = 'lockedin'; act1.push(e); }
+      else if (phase === 'Chooser') { e.kind = e.item ? 'pick' : 'struck'; act1.push(e); }
+      else if (phase === 'TeacherAssigned') { if (e.item) { e.kind = 'teacher'; resolutions.push(e); } }
+      else if (phase === 'FollowUp') { if (e.item) { e.kind = 'followup'; resolutions.push(e); } }
+      else if (phase === 'NoPreference') { if (e.item) { e.kind = 'fill'; fills.push(e); } }
+    });
+    return { act1: act1, act2: resolutions.concat(fills) };
   }
 
   return {
@@ -520,7 +770,8 @@ var Engine = (function () {
     buildLabels: buildLabels, parseTable: parseTable, detectHeaderRow: detectHeaderRow,
     guessRosterMap: guessRosterMap, buildRoster: buildRoster,
     guessFieldMap: guessFieldMap, detectSentinel: detectSentinel, mapSourceRows: mapSourceRows,
-    screenSubmissions: screenSubmissions, runDraft: runDraft
+    screenSubmissions: screenSubmissions, normFollowUp: normFollowUp, runDraft: runDraft,
+    buildStudentPath: buildStudentPath, buildShowSequence: buildShowSequence
   };
 })();
 

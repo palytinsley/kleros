@@ -1,0 +1,29 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <base target="_top">
+  <meta charset="utf-8">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link href="https://fonts.googleapis.com/css2?family=Figtree:wght@400;500;600;700&family=Space+Grotesk:wght@500;600;700&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@tabler/icons-webfont@3.19.0/dist/tabler-icons.min.css">
+  <?!= include_('Styles') ?>
+  <?!= include_('ShowStyles') ?>
+</head>
+<body data-mode="<?= mode ?>">
+  <div class="backdrop" aria-hidden="true"></div>
+  <? if (mode === 'fixture') { ?>
+    <div class="fixture-banner"><i class="ti ti-flask"></i> FIXTURE MODE · synthetic data only · dev project</div>
+  <? } ?>
+  <header class="topbar">
+    <div class="wordmark"><span class="dot"></span>KLEROS <span class="small muted" title="App version"><?= version ?></span></div>
+    <div class="top-actions">
+      <select id="draftPicker" title="Draft"></select>
+      <button class="btn ghost" id="newDraftBtn"><i class="ti ti-plus"></i> New draft</button>
+    </div>
+  </header>
+  <main id="app"><div class="glass pad"><p class="muted">Loading…</p></div></main>
+  <div id="toast" class="toast" hidden></div>
+  <?!= include_('Show') ?>
+  <?!= include_('App') ?>
+</body>
+</html>

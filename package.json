@@ -1,16 +1,19 @@
 {
   "name": "kleros",
-  "version": "0.1.0",
+  "version": "0.6.3",
   "private": true,
   "description": "Kleros: ranked-preference draft app (random serial dictatorship; serial dictatorship when ordered by timestamp). Google Apps Script web app.",
   "scripts": {
-    "test": "node tests/run.js",
+    "test": "node tests/run.js && node tests/api-smoke.js",
     "fixtures": "node fixtures/generate.js",
     "login": "clasp login --no-localhost",
     "status": "clasp status",
-    "push": "clasp push",
+    "prepush": "node scripts/check-version.js",
+    "push": "clasp push --force",
+    "predeploy": "node scripts/check-version.js",
     "deploy": "clasp push && clasp deploy --description \"dev\"",
-    "push:real": "clasp -P .clasp.real.json push",
+    "prepush:real": "node scripts/check-version.js",
+    "push:real": "clasp -P .clasp.real.json push --force",
     "open": "clasp open-script"
   },
   "devDependencies": {

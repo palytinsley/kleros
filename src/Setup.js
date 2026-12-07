@@ -50,3 +50,9 @@ function setupDataSheet() {
   Logger.log('Mode: %s | Kleros Data sheet ID: %s', mode, ss.getId());
   return ss.getId();
 }
+
+/** Production project only: sets KLEROS_MODE=real, then creates the "Kleros Data" sheet. */
+function setupRealDataSheet() {
+  PropertiesService.getScriptProperties().setProperty('KLEROS_MODE', 'real');
+  return setupDataSheet();
+}

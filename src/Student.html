@@ -1,0 +1,30 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <base target="_top">
+  <meta charset="utf-8">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link href="https://fonts.googleapis.com/css2?family=Figtree:wght@400;500;600;700&family=Space+Grotesk:wght@500;600;700&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@tabler/icons-webfont@3.19.0/dist/tabler-icons.min.css">
+  <?!= include_('Styles') ?>
+</head>
+<body data-mode="<?= mode ?>" class="student">
+  <div class="backdrop" aria-hidden="true"></div>
+  <? if (mode === 'fixture') { ?>
+    <div class="fixture-banner"><i class="ti ti-flask"></i> FIXTURE MODE · synthetic data only</div>
+  <? } ?>
+  <header class="topbar">
+    <div class="wordmark"><span class="dot"></span>KLEROS</div>
+  </header>
+  <main id="sapp"><div class="glass pad"><p class="muted">Loading your draft…</p></div></main>
+  <? if (mode === 'fixture') { ?>
+    <div class="viewas glass pad">
+      <label for="viewAs"><i class="ti ti-flask"></i> Fixture only: view as a test student</label>
+      <select id="viewAs"><option value="">Me (ktinsley)</option></select>
+      <p class="small muted">Synthetic students only. This control does not exist in real mode.</p>
+    </div>
+  <? } ?>
+  <div id="toast" class="toast" hidden></div>
+  <?!= include_('StudentApp') ?>
+</body>
+</html>

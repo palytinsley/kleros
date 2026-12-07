@@ -1,0 +1,209 @@
+<script>
+(function () {
+  'use strict';
+  // The student page shows one student their own draft path. Everything it renders
+  // comes from api_studentState, which returns no other student's name or choices.
+  var MODE = document.body.getAttribute('data-mode');
+  var FIXTURE = MODE === 'fixture';
+  var app = document.getElementById('sapp');
+  var state = null, viewAs = '', pollTimer = null, busy = false;
+  var POLL_MS = 12000;
+
+  function esc(s) { return String(s == null ? '' : s).replace(/[&<>"']/g, function (c) { return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]; }); }
+  function $(sel) { return document.querySelector(sel); }
+  function call(fn) {
+    var args = Array.prototype.slice.call(arguments, 1);
+    return new Promise(function (resolve, reject) {
+      google.script.run.withSuccessHandler(resolve).withFailureHandler(reject)[fn].apply(null, args);
+    });
+  }
+  function toast(msg, isErr) {
+    var t = document.getElementById('toast');
+    t.textContent = msg; t.className = 'toast' + (isErr ? ' err' : ''); t.hidden = false;
+    clearTimeout(toast._t); toast._t = setTimeout(function () { t.hidden = true; }, isErr ? 9000 : 4000);
+  }
+
+  // ---------- wording for one replay step ----------
+  function byText(by) {
+    if (!by) return 'already taken';
+    if (by.pick) return 'taken by pick ' + by.pick;
+    if (by.phase === 'Locked-in') return 'pre-assigned before the draft';
+    if (by.phase === 'HandAssigned') return 'assigned by your teacher';
+    if (by.phase === 'TeacherAssigned') return 'assigned by your teacher';
+    if (by.phase === 'FollowUp') return 'taken in the follow-up round';
+    if (by.phase === 'NoPreference') return 'taken in the surprise-me fill';
+    return 'already taken';
+  }
+  function stepHtml(s) {
+    var icon = 'ti-circle-x', cls = 'taken', head = '', sub = '';
+    if (s.kind === 'taken') {
+      head = 'Your #' + s.rank + ' · ' + esc(s.item);
+      sub = 'Already gone — ' + esc(byText(s.by)) + '.';
+    } else if (s.kind === 'got') {
+      icon = 'ti-circle-check'; cls = 'got';
+      head = 'Your #' + s.rank + ' · ' + esc(s.item);
+      sub = 'Still open when your turn came, so it is yours.';
+    } else if (s.kind === 'struck') {
+      icon = 'ti-help-circle'; cls = 'struck';
+      head = 'All of your picks were taken';
+      sub = 'So you get a follow-up pick from what is left.';
+    } else if (s.kind === 'followup') {
+      icon = 'ti-circle-check'; cls = 'got';
+      head = 'Your follow-up pick · ' + esc(s.item);
+      sub = 'You chose this from the leftovers.';
+    } else if (s.kind === 'followupNoPref') {
+      icon = 'ti-dice-5'; cls = 'struck';
+      head = 'You chose “surprise me” in the follow-up round';
+      sub = 'So you joined the random fill.';
+    } else if (s.kind === 'teacher') {
+      icon = 'ti-user-check'; cls = 'got';
+      head = 'Your teacher assigned you ' + esc(s.item);
+      sub = 'None of your ranked picks were open.';
+    } else if (s.kind === 'fill') {
+      icon = 'ti-dice-5'; cls = 'got';
+      head = esc(s.item);
+      sub = 'Drawn for you at random from what was still open.';
+    } else if (s.kind === 'nopref') {
+      icon = 'ti-dice-5'; cls = 'struck';
+      head = 'You did not rank any items';
+      sub = 'So one gets drawn for you at random.';
+    }
+    return '<li class="' + cls + '"><span class="dotmark"><i class="ti ' + icon + '"></i></span>' +
+      '<div><b>' + head + '</b><span class="small muted">' + sub + '</span></div></li>';
+  }
+  function timelineHtml(path) {
+    if (!path || !path.found || !path.steps.length) return '';
+    var pos = path.position ? '<p class="muted">You picked at position <b>' + path.position + '</b> in the draft order.</p>' : '';
+    return '<h2>Your draft path</h2>' + pos + '<ol class="timeline">' + path.steps.map(stepHtml).join('') + '</ol>';
+  }
+  function finalBanner(v) {
+    return '<div class="yours"><span class="small">' + esc(v.label) + ' · ' + esc(v.period) + '</span>' +
+      '<b>' + esc(v.item) + '</b>' +
+      (v.rank ? '<span class="rankpill">your #' + esc(v.rank) + '</span>' : '') + '</div>';
+  }
+
+  // ---------- states ----------
+  function render(v) {
+    state = v;
+    stopPoll();
+    var html = '';
+    if (v.state === 'unknown') {
+      // The page itself requires a Google sign-in, so a blank email almost always
+      // means Apps Script withheld the identity: a student account on a different
+      // domain (pausd.us) from the account that owns the script (pausd.org).
+      html = '<div class="glass pad"><h1>Kleros can’t tell who you are</h1>' +
+        '<p class="lead">Your school account isn’t coming through, so there is no draft to show you.</p>' +
+        '<p class="muted">Try opening the link in a browser where you are signed in to your school account, ' +
+        'and only that account. If it still says this, show this screen to your teacher.</p>' +
+        '<p class="small muted"><b>For the teacher:</b> the server received no email address for this visitor. ' +
+        'Apps Script hides the active user’s identity when a web app runs as its owner and the visitor is ' +
+        'outside the owner’s Workspace domain — see “Student domain” in README.md.</p></div>';
+    } else if (v.state === 'notInDraft') {
+      html = '<div class="glass pad"><h1>You are not part of this draft</h1>' +
+        '<p class="muted">There is no draft for your class period with your name on it. If that seems wrong, tell your teacher.</p></div>';
+    } else if (v.state === 'assigned') {
+      html = '<div class="glass pad"><h1>' + esc(v.draftName) + '</h1>' + finalBanner(v) + timelineHtml(v.path) + '</div>';
+    } else if (v.state === 'waiting') {
+      html = '<div class="glass pad"><h1>Hang tight</h1>' +
+        '<p class="lead">You will be assigned once the follow-up round closes.</p>' +
+        '<p class="muted">Nothing for you to do. This page updates itself the moment your assignment lands.</p>' +
+        '<p class="small muted"><i class="ti ti-loader-2 spin"></i> Watching for your result…</p>' +
+        timelineHtml(v.path) + '</div>';
+      startPoll();
+    } else if (v.state === 'needsTeacher') {
+      html = '<div class="glass pad"><h1>Your teacher will assign you</h1>' +
+        '<p class="muted">Every item in your pool is taken, so your teacher picks for you. This page updates when that happens.</p>' +
+        timelineHtml(v.path) + '</div>';
+      startPoll();
+    } else if (v.state === 'choose') {
+      html = '<div class="glass pad"><h1>Your turn again</h1>' + timelineHtml(v.path) +
+        '<h2>Pick from what is left</h2>' +
+        '<p class="muted">First come, first served. Whoever submits first gets the item.</p>' +
+        '<div id="openList" class="picklist"></div>' +
+        '<div class="btns"><button class="btn primary" id="submitPick" disabled>Lock in my pick</button>' +
+        '<button class="btn ghost" id="refreshList"><i class="ti ti-refresh"></i> Refresh the list</button></div></div>';
+      startPoll();
+    }
+    app.innerHTML = html;
+    if (v.state === 'choose') wirePick(v);
+  }
+
+  function wirePick(v) {
+    var chosen = null;
+    function paint() {
+      var box = document.getElementById('openList');
+      var sent = v.sentinel || 'No Preference - Surprise Me';
+      box.innerHTML = v.open.map(function (it) {
+        return '<label class="pickrow' + (chosen === it ? ' on' : '') + '"><input type="radio" name="pick" value="' + esc(it) + '"' +
+          (chosen === it ? ' checked' : '') + '><span>' + esc(it) + '</span></label>';
+      }).join('') +
+        '<label class="pickrow surprise' + (chosen === '' ? ' on' : '') + '"><input type="radio" name="pick" value=""' +
+        (chosen === '' ? ' checked' : '') + '><span>' + esc(sent) + '</span></label>';
+      Array.prototype.forEach.call(box.querySelectorAll('input[name=pick]'), function (r) {
+        r.onchange = function () { chosen = r.value; paint(); document.getElementById('submitPick').disabled = false; };
+      });
+      document.getElementById('submitPick').disabled = chosen === null;
+    }
+    paint();
+    document.getElementById('refreshList').onclick = function () { load(true); };
+    document.getElementById('submitPick').onclick = function () {
+      if (chosen === null || busy) return;
+      var label = chosen === '' ? 'surprise me' : chosen;
+      if (!confirm('Lock in “' + label + '”? You cannot change it afterwards.')) return;
+      busy = true;
+      var btn = document.getElementById('submitPick');
+      btn.disabled = true; btn.textContent = 'Locking it in…';
+      call('api_studentPick', v.draftId, chosen, viewAs).then(function (nv) {
+        busy = false; render(nv); toast('Locked in. You are all set.');
+      }).catch(function (e) {
+        busy = false;
+        var m = (e && e.message) || String(e);
+        var taken = m.match(/TAKEN:(.*)$/);
+        if (taken) {
+          toast('Someone just took “' + taken[1].trim() + '”. Here is the list again.', true);
+          load(true);
+          return;
+        }
+        if (/CLOSED:/.test(m)) { toast(m.replace(/^.*CLOSED:/, ''), true); load(true); return; }
+        btn.disabled = false; btn.textContent = 'Lock in my pick';
+        toast(m, true);
+      });
+    };
+  }
+
+  // ---------- polling ----------
+  function stopPoll() { if (pollTimer) { clearTimeout(pollTimer); pollTimer = null; } }
+  function startPoll() {
+    stopPoll();
+    pollTimer = setTimeout(function () {
+      if (busy || document.hidden) { startPoll(); return; }
+      call('api_studentState', viewAs).then(function (v) {
+        var changed = !state || v.state !== state.state || v.item !== state.item ||
+          (v.open || []).join('|') !== (state.open || []).join('|');
+        if (changed) render(v); else startPoll();
+      }).catch(function () { startPoll(); });
+    }, POLL_MS);
+  }
+
+  function load(quiet) {
+    if (!quiet) app.innerHTML = '<div class="glass pad"><p class="muted">Loading your draft…</p></div>';
+    return call('api_studentState', viewAs).then(render).catch(function (e) {
+      app.innerHTML = '<div class="glass pad"><h2>Kleros could not load your draft</h2><p class="muted">' +
+        esc((e && e.message) || e) + '</p></div>';
+    });
+  }
+
+  if (FIXTURE) {
+    var sel = document.getElementById('viewAs');
+    call('api_studentFixtureList').then(function (r) {
+      (r.students || []).forEach(function (s) {
+        var o = document.createElement('option');
+        o.value = s.email; o.textContent = s.label;
+        sel.appendChild(o);
+      });
+    }).catch(function () {});
+    sel.onchange = function () { viewAs = sel.value; load(); };
+  }
+  load();
+})();
+</script>
