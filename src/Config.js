@@ -4,7 +4,7 @@
  * FIXTURE_SOURCE_SHEET_ID (dev only; created on demand).
  */
 /** Shown in the dashboard header. Bump the last number for fixes, the middle one for features. */
-var APP_VERSION = 'v.0.06.3';
+var APP_VERSION = 'v.0.06.4';
 
 function props_() { return PropertiesService.getScriptProperties(); }
 
