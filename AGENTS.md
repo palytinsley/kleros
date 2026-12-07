@@ -7,6 +7,123 @@ progress, Hestia). Students rank up to 5 items; Kleros assigns items by draft an
 results on a projector. First use: Supreme Court First Amendment cases, but every draft
 is configured through a setup flow, so any pick list works.
 
+This file has two parts: **how to work** (this top part: follow every step, every
+session) and **what Kleros is** (from "Stack" down: the product spec). Commands and setup
+are in README.md. Shipped changes are in CHANGELOG.md.
+
+## Start of every session
+
+1. `git fetch` and check which branch you are on. Work happens on `wip-projector` until
+   Ken says otherwise. If `main` or any other branch is ahead of your branch, tell Ken before
+   doing anything else.
+2. Read the "Definition of done" below. You will run it at the end.
+3. Work only on what Ken asked for. Product rules start at "Stack".
+
+## Definition of done (run this before you report anything)
+
+Do every step that applies, in order. A step you skip goes in the report with the reason.
+
+1. **Version.** If anything in `src/` changed, bump the version without being asked:
+   `version` in package.json and `APP_VERSION` in src/Config.js (`0.6.4` = `v.0.06.4`).
+   Last number for fixes, middle number for features. One bump per piece of work, in the
+   same commit as the change, never a separate "bump" commit afterward.
+2. **Changelog.** Add an entry at the top of CHANGELOG.md for the new version: what changed,
+   in plain language Ken can read.
+3. **Docs.** If the change alters anything README.md or this file describes (a setting, a
+   screen, a phase, a command), update that section now. Stale docs are a bug.
+4. **Test.** `npm test` must end in `ALL PASSED` for both suites. If it fails, fix it or
+   stop and report the failure. Never push failing code.
+5. **Push to the dev project.** `npm run push` (never `clasp push` directly; the npm script
+   runs the version check and passes `--force`). Allowed without asking: dev runs only on
+   synthetic fixture data.
+6. **Update the dev web app link.** A push does not change what the /exec link serves.
+   Follow "Updating the /exec deployment" below. Do this without asking; never leave it for
+   Ken to do in the Apps Script editor.
+7. **Commit and push to GitHub.** After every clasp push, commit everything that changed,
+   including `version-stamp.json` (the push rewrites it), then `git push` the branch. Code
+   must never exist only in Apps Script or only in the Codespace. No real data in commit
+   messages.
+8. **Report** to Ken in this shape, short and plain:
+   - Version: v.0.0X.Y (or "no src change, no bump")
+   - What changed: one or two lines
+   - Tests: passed (N checks) / failed (why)
+   - Dev source push: done / not done
+   - Dev /exec link: now serves saved version N / not updated (why)
+   - GitHub: commit `abc1234` pushed to `wip-projector`
+   - Docs updated: which files, or "none needed"
+
+Then stop.
+
+## Releasing
+
+### Dev project (fixture data): automatic
+
+The dev project (`.clasp.json`) runs only on synthetic data. Agents push and update its
+/exec link as part of every finished change (steps 5 and 6 above). Ken does not approve,
+type anything, or redeploy by hand for dev.
+
+### Production (real student data): Ken approves each release
+
+1. Only when Ken explicitly approves that release, for that version, in chat. Approval to
+   write code or test on dev is not approval to release.
+2. Only from `main`. If the commit to release is not on main, stop and tell Ken. (Today
+   `main` is behind `wip-projector`; it has to be merged first, with Ken's OK.)
+3. Ask Ken to type the version number in chat. Continue only if it matches exactly.
+4. Run the Definition of done steps 1 to 4 first. Then `npm run push:real`, then update the
+   production /exec deployment (below, with `-P .clasp.real.json` on every clasp command),
+   then commit and push to GitHub.
+5. Report the production source push and the production link separately, like the dev
+   report.
+
+Never run `setupDataSheet` / `setupRealDataSheet`, change web app access, or read the real
+response sheet as part of a release.
+
+### Updating the /exec deployment
+
+The web app link (`.../exec`) serves a frozen saved version. Students and the QR code use
+it, so it must be updated after every push. Do it with clasp; never make a new deployment.
+Deployment IDs are not written in this public repo. Look them up each time.
+
+1. `npx clasp list-deployments` (add `-P .clasp.real.json` for production). Ignore the
+   `@HEAD` entry; that is the editors-only /dev link.
+2. Find the live deployment: the one whose description starts with `LIVE`. If none is
+   labeled yet and there is exactly one other deployment, that one is live. If there are
+   several and none says `LIVE`, ask Ken once which /exec link he uses (he can copy it from
+   the QR screen), then label it in step 4. Never delete a deployment without asking.
+3. `npx clasp create-version "v.0.0X.Y what changed"` and note the version number it prints.
+4. `npx clasp update-deployment <deploymentId> -V <versionNumber> -d "LIVE v.0.0X.Y what changed"`.
+5. Run `npx clasp list-deployments` again and confirm the live deployment now shows that
+   version number. Report that number. If it does not match, say so; never claim it worked.
+
+Do not use `npm run deploy`. It runs `clasp deploy`, which creates a new deployment (a new
+/exec URL nobody uses) instead of updating the live one, and it pushes without `--force`.
+
+### Checking a push landed (when something looks off)
+
+A push can print success and not land. To compare: copy `.clasp.json` (or
+`.clasp.real.json`) into an empty temp folder as `.clasp.json`, run
+`npx clasp -P <temp>/.clasp.json pull`, then `diff -r src <temp>/src`. Never pull into the
+repo's own `src/`.
+
+## Git
+
+- Work on `wip-projector` until Ken says to merge. Production releases only from `main`.
+- Commit and push the branch after every clasp push (Definition of done step 7). Otherwise
+  commit and push when Ken asks.
+- Never commit real student data, `.clasprc.json`, or anything in the `.gitignore` data
+  section. This repo is public.
+
+## Gotchas (learned the hard way)
+
+- Pushing alone does not change what the /exec link serves. Update the deployment.
+- An Apps Script editor tab opened before a push can save a stale copy over pushed code.
+  Tell Ken to close and reopen any editor tab after a push.
+- A push that adds OAuth scopes needs re-authorization: Ken runs `setupDataSheet` (dev) or
+  `setupRealDataSheet` (production) once in the editor. Say so in the report.
+- `scripts/check-version.js` only compares against the last push from this machine, using
+  `version-stamp.json`. If the stamp is not committed, a fresh Codespace cannot catch an
+  unbumped change. That is why step 7 commits it.
+
 ## Stack
 - Google Apps Script + Google Sheets + clasp (`@google/clasp` pinned to 3.4.1).
 - Frontend: plain HTML/CSS/JS served by HtmlService as a web app. **No React.**
@@ -32,7 +149,7 @@ is configured through a setup flow, so any pick list works.
 - In docs and code comments, call the mechanism a "ranked-preference draft (random serial
   dictatorship; serial dictatorship when ordered by timestamp)". Don't call it "ranked-choice"
   (that means instant-runoff voting).
-- Student-facing UI text (projector, phase 2 student page) just says "draft".
+- Student-facing UI text (projector, student page) just says "draft".
 
 ## Hard constraints
 - Student data stays in Apps Script + Google Sheets. No Supabase, no external database,
@@ -59,9 +176,9 @@ is configured through a setup flow, so any pick list works.
   `KLEROS_DATA_SHEET_ID`, `TEACHER_ALLOWLIST`), never hard-coded per environment.
 - The Kleros Data sheet is created by `setupDataSheet()` (dev) or `setupRealDataSheet()`
   (production) in src/Setup.js, run once from the editor; clasp cannot create a standalone Sheet. IDs are recorded in README.md.
-- `clasp push` silently skips in a non-TTY shell when `appsscript.json` changed; use
-  `clasp push --force`.
-- A `deploy:real` script (modeled on Themis's `deploy_real_v1.js`) comes later.
+- `clasp push` silently skips in a non-TTY shell when `appsscript.json` changed. The npm
+  push scripts already pass `--force`; that is one reason to push only through npm.
+- There is no `deploy:real` script yet. Release with the manual steps in "Releasing" above.
 
 ## Data model (Kleros Data spreadsheet; long tables keyed by DraftID)
 - Drafts: DraftID | Name | CreatedAt | Status (Setup/Previewed/Locked) | SourceSheetID |
@@ -71,6 +188,7 @@ is configured through a setup flow, so any pick list works.
 - Submissions: DraftID | Email | Timestamp | Period | Choice1..Choice5 | Included | ExcludeReason
 - Results: DraftID | Email | Period | Label | Item | RankReceived | Phase
   (Chooser/TeacherAssigned/FollowUp/NoPreference/HandAssigned/Locked-in) | Status
+  (Assigned/Needs teacher/Waiting)
 - AuditLog: DraftID | Step | Period | Email | Phase | OrderPosition | ChoicesJSON |
   OpenItemsBeforeJSON | Result | Note. It must let anyone replay why each student got
   what they got; the student page and the projector reveal both read it.
@@ -123,7 +241,8 @@ is configured through a setup flow, so any pick list works.
 - Roster matches submissions by email (case-insensitive, trimmed); flags off-roster
   submissions and rostered non-submitters.
 - SettingsJSON: order (random|timestamp), cutoff on/off + datetime, sentinel, poolScope,
-  showRank + revealMode (one|all) for the projector *grid*, presentation pacing
+  showRank + revealMode (one|all) (**unused**: they were for a projector grid that no longer
+  exists; Show.html ignores both, but the Settings step still shows them), presentation pacing
   (countdownSeconds 5, revealSeconds 4, finalCountdownSeconds 3), studentUrl (optional
   override for the QR target), plus engine state: teacherAssignments, overridePools,
   lockedIn, followUpPicks, handEdits, revealedPools.
@@ -139,9 +258,7 @@ is configured through a setup flow, so any pick list works.
 - Follow-up panel per pool: "N of M struck-out students done", labels only. The picks
   themselves appear on the projector board. "Run final fill" is blocked by outstanding
   students, exactly as Phase B is.
-- Milestone 2 left: popularity view (1st-choice and top-5 counts per item per period),
-  re-run diff before accepting, locked-in pre-assignments.
-- Milestone 3: Auxo adapter, shared-pool mode tested on a cross-period fixture, colleague-copy README.
+- Not built yet: see "Roadmap" at the end of this file.
 
 ## Presentation mode (teacher only, allowlist-gated)
 - A full-screen reveal of one pool's draft, opened from the dashboard ("Present"), built
@@ -176,7 +293,8 @@ is configured through a setup flow, so any pick list works.
 - Projector rules hold: near-black, large high-contrast type, **no blur or glass on this
   view**. Behind a dark shade, soft gradient blobs drift slowly (CSS transforms only);
   `prefers-reduced-motion` freezes them and cuts confetti. The live rank toggle in the
-  control bar is separate from the `showRank` setting (which governs the grid view).
+  control bar is the only rank control; it is remembered in localStorage. The `showRank`
+  setting has no effect.
 
 ## Student page (QR target)
 - Route: `?page=me`. A non-allowlisted visitor to the bare link lands here too.
@@ -206,16 +324,7 @@ is configured through a setup flow, so any pick list works.
   no backdrop/blur, very large names, gradient only on the revealed item.
 - Styling never blocks engine/preview/struck-out/lock work.
 
-## Phase 2
-Built: see "Student page (QR target)" and "Presentation mode" above.
-
-## Working conventions
-- Commit and push only when asked. No real data in commit messages.
-- **Every change to `src/` bumps the version**, in the same piece of work and without being
-  asked: `version` in package.json and `APP_VERSION` in src/Config.js (`0.4.0` = `v.0.04.0`).
-  Last number for fixes, middle number for features. State the new version when reporting.
-  `npm run push`, `push:real` and `deploy` refuse to run otherwise (scripts/check-version.js);
-  always push through npm, never `clasp push` directly. Commit version-stamp.json with the change.
+## Tests
 - `npm test` runs the engine checks (tests/run.js → src/Tests.js) and an API smoke test
   against mocked Apps Script services (tests/api-smoke.js). Fixtures come from
   `npm run fixtures`; never hand-edit src/Fixtures.js.
@@ -241,3 +350,16 @@ they use git history and get no version suffix.
    Never overwrite or edit an older version.
 5. Keep exact filenames Ken types and the names of existing files. In names you choose,
    use only letters, digits, spaces and `.` `_` `-`.
+
+## Roadmap (not built yet)
+- Popularity view: 1st-choice and top-5 counts per item per period.
+- Re-run diff before accepting a re-roll.
+- Locked-in pre-assignments: half built. The engine and tests support them
+  (`settings.lockedIn`, phase Locked-in); the dashboard has no control to set them.
+- Remove the unused `showRank` / `revealMode` settings from the Settings step (src change).
+- Auxo adapter (roster step has a stub).
+- Shared-pool mode tested on a cross-period fixture.
+- Colleague-copy README.
+- Release scripts so agents can't skip steps: tests inside the push scripts, a script that
+  updates the /exec deployment and verifies it, a `deploy:real` with a typed-version prompt,
+  and a check that `version-stamp.json` is committed.
