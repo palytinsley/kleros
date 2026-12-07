@@ -4,6 +4,8 @@
   "private": true,
   "description": "Kleros: ranked-preference draft app (random serial dictatorship; serial dictatorship when ordered by timestamp). Google Apps Script web app.",
   "scripts": {
+    "test": "node tests/run.js",
+    "fixtures": "node fixtures/generate.js",
     "login": "clasp login --no-localhost",
     "status": "clasp status",
     "push": "clasp push",
