@@ -201,6 +201,9 @@
   #show .finalbtn[disabled] { background: rgba(255,255,255,0.12); color: rgba(255,255,255,0.5); cursor: default; }
   #show .finalbtn.ghost { background: none; border: 2px solid rgba(255,107,122,0.7); color: #ff9aa5; margin-top: 1.2vh; }
   #show .finalbtn.ghost[hidden] { display: none; }
+  #show .replays { display: flex; gap: 0.8vw; margin-top: 1.2vh; }
+  #show .finalbtn.replay { margin-top: 0; background: none; border: 2px solid rgba(255,255,255,0.35);
+    color: rgba(255,255,255,0.85); font-size: clamp(12px,1.1vw,18px); letter-spacing: 0.04em; }
   #show .note { color: rgba(255,255,255,0.55); font-size: clamp(12px,1.2vw,20px); margin-top: 1.5vh; }
   @media (max-width: 900px) {
     #show .show-board { grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(60vh, 1fr) auto; overflow-y: auto; }

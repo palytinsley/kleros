@@ -205,7 +205,7 @@ window.KlerosShow = (function () {
   var S = {
     data: null, act: 1, idx: 0, step: '', cur: 0,
     speed: 4000, playing: true, phase: 'pre', open: false, showRank: store('showrank') !== '0',
-    poll: null, onExit: null, fsNote: false
+    poll: null, onExit: null, fsNote: false, quiet: false
   };
   var root = null, stage = null, bar = null, prog = null, canvas = null, hideTimer = null;
   var board = null, rows = [], hero = null, flight = null, cues = [], sizer = null;
@@ -692,6 +692,29 @@ window.KlerosShow = (function () {
     }
     showStep(next);
   }
+  /**
+   * Jump to the final board without replaying anything. Used once a period's fill has
+   * been revealed: nothing is recomputed or saved, the board is rebuilt from S.data.
+   * quiet skips the confetti and sound (reopening the show, not a reveal).
+   */
+  function showFinalBoard(quiet) {
+    stopPoll();
+    clearSched();
+    clearCues();
+    dropBoard();
+    Fx.clear();
+    S.act = 2;
+    S.phase = 'pre';
+    S.quiet = !!quiet;
+    skipToEnd();
+  }
+
+  /** Watch the reveal again from the start screen. Results stay the same: no server call. */
+  function replay(act) {
+    S.act = act;
+    preShow(act === 2 ? 'Replay: follow-up picks and surprise-me fills.' : 'Replay of the draft.');
+  }
+
   function skipToEnd() {
     if (S.phase === 'finale' || !S.data || !seq().length) return;
     clearSched();
@@ -719,9 +742,12 @@ window.KlerosShow = (function () {
     if (chip) chip.hidden = true;
     paintFoot();
     paintUnpicked();
-    Sound.flourish();
-    Fx.burst(120, 0.5, 0.6, 1.4);
-    Fx.rain(70);
+    if (!S.quiet) {
+      Sound.flourish();
+      Fx.burst(120, 0.5, 0.6, 1.4);
+      Fx.rain(70);
+    }
+    S.quiet = false;
     paintSide();
     wake();
   }
@@ -772,22 +798,37 @@ window.KlerosShow = (function () {
     var url = S.data.studentUrl;
     var locked = !!S.data.locked;
     var hasAct2 = (S.data.act2 || []).length > 0;
+    // Once this period's fill has been revealed, the follow-up round is over: no counter,
+    // no "Run final fill". The draft board links to the final board instead.
+    var revealed = !!S.data.finalRevealed && hasAct2;
+    var live = S.act === 1 && !locked && !revealed;
     side.innerHTML = (url ? '<div id="qrbox"></div>' : '') +
       '<div class="qrline">Scan to see your draft</div>' +
       (url ? '<div class="qrurl">' + esc(url) + '</div>' : '<div class="qrurl">No web app URL yet — set it in Settings.</div>') +
       // A locked draft is already final: no follow-up round to wait for.
-      (locked || S.act === 2 ? '' : '<div class="counter" id="fuCounter"><span class="lab">Follow-up picks</span><b>—</b></div>') +
-      (S.act === 1 && hasAct2
+      (live ? '<div class="counter" id="fuCounter"><span class="lab">Follow-up picks</span><b>—</b></div>' : '') +
+      (S.act === 1 && revealed ? '<button class="finalbtn" id="toFinal">Show final board</button>' : '') +
+      (S.act === 1 && hasAct2 && !revealed
         ? '<button class="finalbtn" id="runFill"' + (locked ? '' : ' disabled') + '>' +
           (locked ? 'Reveal the final fill' : 'Run final fill') + '</button>'
         : '') +
-      (S.act === 1 && !locked ? '<button class="finalbtn ghost" id="overrideFill" hidden>Override: fill now</button>' : '');
+      (live ? '<button class="finalbtn ghost" id="overrideFill" hidden>Override: fill now</button>' : '') +
+      (S.act === 2 && hasAct2
+        ? '<div class="replays"><button class="finalbtn replay" id="replayFill">Replay final fill</button>' +
+          '<button class="finalbtn replay" id="replayDraft">Replay the draft</button></div>'
+        : '');
     if (url) {
       loadQr().then(function (ok) {
         var box = document.getElementById('qrbox');
         if (box) box.innerHTML = ok ? qrHtml(url) : '';
       });
     }
+    var toFinal = document.getElementById('toFinal');
+    if (toFinal) toFinal.onclick = function (e) { e.stopPropagation(); showFinalBoard(false); };
+    var rf = document.getElementById('replayFill');
+    if (rf) rf.onclick = function (e) { e.stopPropagation(); replay(2); };
+    var rd = document.getElementById('replayDraft');
+    if (rd) rd.onclick = function (e) { e.stopPropagation(); replay(1); };
     var btn = document.getElementById('runFill');
     if (btn && locked) {
       // Already locked: go straight to the final-fill reveal, nothing to gate.
@@ -795,7 +836,7 @@ window.KlerosShow = (function () {
     } else if (btn) {
       btn.onclick = function (e) { e.stopPropagation(); runFinalFill(btn); };
     }
-    if (S.act === 1 && !locked) pollFollowUp();
+    if (live) pollFollowUp();
   }
 
   // ---------- follow-up round: live counter, then the final fill ----------
@@ -890,6 +931,12 @@ window.KlerosShow = (function () {
       .withSuccessHandler(function (data) {
         S.data = data;
         S.speed = Math.max(1000, (Number(data.settings.revealSeconds) || 4) * 1000);
+        // Fill already revealed for this period: reopening goes straight to the final
+        // board. Replays of the fill and the draft sit on its side panel.
+        if (S.act === 1 && data.finalRevealed && (data.act2 || []).length) {
+          showFinalBoard(true);
+          return;
+        }
         if (!(S.act === 2 ? data.act2 : data.act1 || []).length) {
           stage.innerHTML = '<div class="pre"><h1>Nothing to show yet</h1>' +
             '<p class="note">This period has nothing left to reveal.</p>' +

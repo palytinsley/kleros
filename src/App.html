@@ -368,6 +368,12 @@
     return html + '</div>';
   }
 
+  /** True once this period's final fill has been shown on the projector (saved on the draft). */
+  function fillRevealed(p) {
+    var s = ((state.view || {}).draft || {}).settings || {};
+    return !!(s.revealedPools || {})[p.name] && !p.blocked;
+  }
+
   /** Presentation mode: a read-only reveal of a draft that was already computed. */
   function present(pool, final) {
     if (!state.view || !pool) return toast('Pick a period first.', true);
@@ -381,6 +387,7 @@
   function followUpPanel(p) {
     var f = p.followUp;
     if (!f || !f.total) return '';
+    var revealed = fillRevealed(p);
     var chips = function (list, cls) {
       return list.map(function (l) { return '<span class="chip ' + cls + '">' + esc(l) + '</span>'; }).join(' ');
     };
@@ -390,7 +397,9 @@
       'First come, first served. Each pick appears on the projector board as it comes in.</p></div>' +
       '<div class="shrink btns" style="margin:0">' +
       '<button class="btn ghost" id="fuRefresh"><i class="ti ti-refresh"></i> Refresh</button>' +
-      '<button class="btn primary" id="runFill"' + (p.blocked ? ' disabled' : '') + '><i class="ti ti-player-play"></i> Run final fill</button>' +
+      (revealed
+        ? '<button class="btn primary" id="runFill" data-revealed="1"><i class="ti ti-presentation"></i> Show final board</button>'
+        : '<button class="btn primary" id="runFill"' + (p.blocked ? ' disabled' : '') + '><i class="ti ti-player-play"></i> Run final fill</button>') +
       '</div></div>' +
       (f.done.length ? '<p class="small"><span class="muted">Picked:</span> ' + chips(f.done, 'ok') + '</p>' : '') +
       (f.outstanding.length ? '<p class="small"><span class="muted">Still deciding:</span> ' + chips(f.outstanding, 'warn') + '</p>' : '') +
@@ -442,7 +451,8 @@
     var fur = $('#fuRefresh');
     if (fur) fur.onclick = loadDashboard;
     var rfill = $('#runFill');
-    if (rfill) rfill.onclick = function () {
+    if (rfill && rfill.dataset.revealed) rfill.onclick = function () { present(p.name); };
+    else if (rfill) rfill.onclick = function () {
       call('api_finalFill', v.draft.id, p.name).then(function (r) {
         if (!r.ok) return toast('Still waiting on ' + r.outstanding.length + ' struck-out student(s): ' +
           r.outstanding.join(', ') + '. Assign them below, or use Override: fill now.', true);
