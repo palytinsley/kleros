@@ -1,4 +1,16 @@
 {
-  "scriptId": "REPLACE_WITH_DEV_SCRIPT_ID",
-  "rootDir": "src"
+  "scriptId": "1gwyDJJkix4cEyY_ifI95gPyb85g8oWa_8uXXQ7WaYAHTjz2YMxl1o8gI",
+  "rootDir": "src",
+  "scriptExtensions": [
+    ".js",
+    ".gs"
+  ],
+  "htmlExtensions": [
+    ".html"
+  ],
+  "jsonExtensions": [
+    ".json"
+  ],
+  "filePushOrder": [],
+  "skipSubdirectories": false
 }

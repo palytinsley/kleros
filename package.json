@@ -2,7 +2,7 @@
   "name": "kleros",
   "version": "0.1.0",
   "private": true,
-  "description": "Kleros: ranked-choice draft app (Google Apps Script web app)",
+  "description": "Kleros: ranked-preference draft app (random serial dictatorship; serial dictatorship when ordered by timestamp). Google Apps Script web app.",
   "scripts": {
     "login": "clasp login --no-localhost",
     "status": "clasp status",

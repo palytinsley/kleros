@@ -1,6 +1,7 @@
 # Kleros: project rules
 
-Kleros is a ranked-choice draft app for Ken Tinsley's classroom (Palo Alto High School),
+Kleros is a ranked-preference draft app (random serial dictatorship; serial dictatorship
+when ordered by timestamp) for Ken Tinsley's classroom (Palo Alto High School),
 part of a Greek-named Apps Script suite (Themis = grader, Auxo = gradebook, Argus = Doc
 progress, Hestia). Students rank up to 5 items; Kleros assigns items by draft and shows
 results on a projector. First use: Supreme Court First Amendment cases, but every draft
@@ -13,6 +14,12 @@ is configured through a setup flow, so any pick list works.
 - Web app runs as the deploying user (ktinsley@pausd.org). Teacher dashboard is gated to
   an allowlist of staff emails in Script Properties (default `ktinsley@pausd.org`).
 - Source lives in `src/` (clasp `rootDir`).
+
+## Terminology
+- In docs and code comments, call the mechanism a "ranked-preference draft (random serial
+  dictatorship; serial dictatorship when ordered by timestamp)". Don't call it "ranked-choice"
+  (that means instant-runoff voting).
+- Student-facing UI text (projector, phase 2 student page) just says "draft".
 
 ## Hard constraints
 - Student data stays in Apps Script + Google Sheets. No Supabase, no external database,
@@ -37,6 +44,10 @@ is configured through a setup flow, so any pick list works.
   response sheet. Push with `npm run push:real`.
 - Mode and IDs live in Script Properties (`KLEROS_MODE` = `fixture` | `real`,
   `KLEROS_DATA_SHEET_ID`, `TEACHER_ALLOWLIST`), never hard-coded per environment.
+- The Kleros Data sheet is created by `setupDataSheet()` (src/Setup.js), run once from
+  the editor; clasp cannot create a standalone Sheet. IDs are recorded in README.md.
+- `clasp push` silently skips in a non-TTY shell when `appsscript.json` changed; use
+  `clasp push --force`.
 - A `deploy:real` script (modeled on Themis's `deploy_real_v1.js`) comes later.
 
 ## Data model (Kleros Data spreadsheet; long tables keyed by DraftID)
