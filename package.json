@@ -1,0 +1,17 @@
+{
+  "name": "kleros",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Kleros: ranked-choice draft app (Google Apps Script web app)",
+  "scripts": {
+    "login": "clasp login --no-localhost",
+    "status": "clasp status",
+    "push": "clasp push",
+    "deploy": "clasp push && clasp deploy --description \"dev\"",
+    "push:real": "clasp -P .clasp.real.json push",
+    "open": "clasp open-script"
+  },
+  "devDependencies": {
+    "@google/clasp": "3.4.1"
+  }
+}

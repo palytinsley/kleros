@@ -1,0 +1,25 @@
+# Dependencies
+node_modules/
+
+# clasp credentials (never commit)
+.clasprc.json
+creds.json
+client_secret*.json
+
+# Real student data: never commit. Exports, downloads, gradebook CSVs.
+exports/
+real-data/
+private/
+*.real.csv
+*.real.tsv
+*.xlsx
+*.xls
+*.csv
+*.tsv
+# ...except the synthetic fixtures, which are fake by design
+!fixtures/
+!fixtures/**
+
+# OS / editor
+.DS_Store
+*.log

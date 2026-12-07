@@ -1,0 +1,12 @@
+{
+  "name": "Kleros (Apps Script + clasp)",
+  "image": "mcr.microsoft.com/devcontainers/javascript-node:1-22-bookworm",
+  "customizations": {
+    "vscode": {
+      "extensions": [
+        "anthropic.claude-code"
+      ]
+    }
+  },
+  "postCreateCommand": "npm install"
+}
